@@ -299,7 +299,7 @@ Environment Variables:
   S3_HOST                - S3 service host (default: 127.0.0.1)
   S3_PORT                - S3 service port (default: 9000)
   S3_ADMIN_PORT          - Local management port for a managed server (default: 9001)
-  RUSTFS_ADMIN_ENDPOINT  - Management origin for DEPLOY_MODE=existing (legacy default: S3 origin)
+  RUSTFS_ADMIN_ENDPOINT  - Required management origin for DEPLOY_MODE=existing
   RUSTFS_ADMIN_LEGACY_ON_S3 - Set true to provision through S3 with an older binary
   S3_ACCESS_KEY          - Main user access key (default: rustfsadmin)
   S3_SECRET_KEY          - Main user secret key (default: rustfsadmin)
@@ -537,28 +537,30 @@ fi
 # Select the provisioning origin before the first signed request. Never retry a
 # management write on the data listener after a failed request.
 if [[ "$DEPLOY_MODE" == existing ]]; then
-    if [[ "${RUSTFS_ADMIN_LEGACY_ON_S3:-}" == false && -z "${RUSTFS_ADMIN_ENDPOINT:-}" ]]; then
+    if [[ -z "${RUSTFS_ADMIN_ENDPOINT:-}" ]]; then
         echo "Set RUSTFS_ADMIN_ENDPOINT for a split service" >&2
         exit 1
     fi
-    ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT-${S3_ENDPOINT}}"
+    ADMIN_ENDPOINT="$RUSTFS_ADMIN_ENDPOINT"
     ADMIN_ENDPOINT="${ADMIN_ENDPOINT%/}"
-    python3 - "$ADMIN_ENDPOINT" <<'PY'
+    python3 - "$ADMIN_ENDPOINT" "$S3_ENDPOINT" <<'PY'
 import sys
 from urllib.parse import urlsplit
+
+def listener(origin):
+    return origin.hostname, origin.port if origin.port is not None else (443 if origin.scheme == "https" else 80)
+
 
 try:
     url = urlsplit(sys.argv[1])
     valid = (url.scheme in ("http", "https") and url.hostname and url.port != 0
              and url.username is None and not (url.path or url.query or url.fragment)
-             and sys.argv[1] == f"{url.scheme}://{url.netloc}")
+             and sys.argv[1] == f"{url.scheme}://{url.netloc}" and listener(url) != listener(urlsplit(sys.argv[2])))
 except ValueError:
     valid = False
 if not valid:
-    sys.exit("RUSTFS_ADMIN_ENDPOINT must be an HTTP(S) origin")
+    sys.exit("RUSTFS_ADMIN_ENDPOINT must be a separate HTTP(S) management origin")
 PY
-elif [[ "${RUSTFS_ADMIN_LEGACY_ON_S3:-}" == true ]]; then
-    ADMIN_ENDPOINT="$S3_ENDPOINT"
 else
     export RUSTFS_ADMIN_LEGACY_ON_S3=false
     export RUSTFS_CONSOLE_ADDRESS="127.0.0.1:${S3_ADMIN_PORT}"
@@ -1102,37 +1104,74 @@ fi
 # Provision alt user (required by suite)
 log_info "Provisioning alt user..."
 provision_error_element='<([[:alnum:]_.-]+:)?Error([[:space:]/>])'
-# Avoid double-encoding '%' in pre-escaped queries. Sign
-# management URLs exactly as sent, including literal '+' and '&' in user IDs.
-admin_put() {
-    local desc="$1"
-    shift
-    local response
+# Sign the exact escaped URL. Never follow redirects or write to an existing
+# principal on conflict. Keep request bodies and server diagnostics out of logs.
+admin_request() {
+    local method="$1" path="$2" response
+    local args=(-X "$method")
+    if [[ "$method" == POST ]]; then
+        args+=(-H 'Content-Type: application/json' --data-binary @-)
+    fi
     if ! response=$(s3_curl --silent --max-time 30 --write-out '%{http_code}' \
         --aws-sigv4 "aws:amz:${S3_REGION}:s3" --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
-        -X PUT "$@" 2>/dev/null) || [[ ! "$response" =~ 2[0-9][0-9]$ || "$response" =~ $provision_error_element ]]; then
-        log_error "$desc"
+        "${args[@]}" \
+        "${ADMIN_ENDPOINT}/rustfs/admin/v5/$path" 2>/dev/null) || [[ ! "$response" =~ 2[0-9][0-9]$ ]]; then
         return 1
     fi
+    printf '%s' "${response%???}"
 }
 
-alt_user_payload=$(python3 -c 'import json, os; print(json.dumps({"secretKey": os.environ["S3_ALT_SECRET_KEY"], "status": "enabled"}))')
-alt_user_query=$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["S3_ALT_ACCESS_KEY"], safe=""))')
-admin_put "Failed to add alt user" \
-    -H 'Content-Type: application/json' \
-    -d "$alt_user_payload" \
-    "${ADMIN_ENDPOINT}/rustfs/admin/v3/add-user?accessKey=${alt_user_query}" || exit 1
+alt_user_query=$(python3 -c 'import os, urllib.parse, uuid
+print(urllib.parse.urlencode({"userId": os.environ["S3_ALT_ACCESS_KEY"], "requestId": uuid.uuid4()}, quote_via=urllib.parse.quote))')
+if ! created=$(python3 -c 'import json, os; print(json.dumps({"secretKey": os.environ["S3_ALT_SECRET_KEY"]}))' |
+    admin_request POST "users?$alt_user_query") || ! created_etag=$(python3 -c 'import json, os, sys
+user = json.load(sys.stdin)
+if user["name"] != "users/" + os.environ["S3_ALT_ACCESS_KEY"] or not user["etag"]:
+    sys.exit(1)
+print(user["etag"])' <<<"$created" 2>/dev/null); then
+    log_error "Failed to add alt user"
+    exit 1
+fi
 
-# Explicitly attach built-in policy via policy mapping
-admin_put "Failed to set user policy" \
-    "${ADMIN_ENDPOINT}/rustfs/admin/v3/set-user-or-group-policy?isGroup=false&policyName=readwrite&userOrGroup=${alt_user_query}" || exit 1
+# The user etag and the policy binding etag cover different resources.
+if ! bindings=$(python3 -c 'import json, os; print(json.dumps({"principals": ["users/" + os.environ["S3_ALT_ACCESS_KEY"]]}))' |
+    admin_request POST "policyBindings:search") || ! attachment=$(python3 -c 'import json, os, sys, uuid
+page = json.load(sys.stdin)
+row, = page["policyBindings"]
+if (page.get("nextPageToken") or row["principal"] != "users/" + os.environ["S3_ALT_ACCESS_KEY"]
+        or row["policies"] != [] or not row["etag"]):
+    sys.exit(1)
+print(json.dumps({"principal": row["principal"], "policies": ["policies/readwrite"],
+                  "etag": row["etag"], "requestId": str(uuid.uuid4())}))' <<<"$bindings" 2>/dev/null); then
+    log_error "Failed to read user policy"
+    exit 1
+fi
+
+# Verify the created identity after obtaining the binding revision. The binding
+# etag also covers the principal revision if it changes after this read.
+alt_user_id=$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["S3_ALT_ACCESS_KEY"], safe=""))')
+if ! current=$(admin_request GET "users/$alt_user_id") ||
+    ! python3 -c 'import json, os, sys
+user = json.load(sys.stdin)
+if user["name"] != "users/" + os.environ["S3_ALT_ACCESS_KEY"] or user["etag"] != sys.argv[1]:
+    sys.exit(1)' "$created_etag" <<<"$current" 2>/dev/null; then
+    log_error "Failed to confirm alt user identity"
+    exit 1
+fi
+
+if ! attached=$(admin_request POST "policyBindings:attach" <<<"$attachment") || ! python3 -c 'import json, os, sys
+row = json.load(sys.stdin)
+if row["principal"] != "users/" + os.environ["S3_ALT_ACCESS_KEY"] or row["policies"] != ["policies/readwrite"]:
+    sys.exit(1)' <<<"$attached" 2>/dev/null; then
+    log_error "Failed to set user policy"
+    exit 1
+fi
 
 # Sanity check: alt user can list buckets
-if ! alt_buckets=$(s3_awscurl --fail-with-body \
+if ! alt_buckets=$(AWS_ACCESS_KEY_ID="$S3_ALT_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$S3_ALT_SECRET_KEY" \
+    s3_awscurl --fail-with-body \
     --service s3 \
     --region "${S3_REGION}" \
-    --access_key "${S3_ALT_ACCESS_KEY}" \
-    --secret_key "${S3_ALT_SECRET_KEY}" \
     -X GET \
     "${S3_ENDPOINT}/" 2>/dev/null) || [[ "$alt_buckets" =~ $provision_error_element ]]; then
     log_error "Alt user cannot list buckets"

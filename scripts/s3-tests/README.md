@@ -102,7 +102,7 @@ DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 RUSTFS_ADMIN_ENDPOINT=ht
 - Connects directly to the specified service endpoint
 - Automatically fetches s3-tests at the pinned revision if missing
 - Automatically installs missing dependencies (awscurl, tox, gettext)
-- **Note**: The service must already have the alt user (`rustfsalt`) provisioned, or the script will provision it automatically
+- Use a fresh disposable alternate identity. The runner creates it and conditionally attaches `readwrite` using the policy binding etag. A conflict stops provisioning. Reconcile the user and binding after a lost response before starting another run.
 
 **Automatic Cleanup**: The script uses trap handlers to automatically clean up resources when it exits (success or failure):
 - Stops RustFS process (build/binary mode)
@@ -138,8 +138,7 @@ DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 RUSTFS_ADMIN_ENDPOINT=ht
 - `S3_HOST`: S3 service host (default: `127.0.0.1`)
 - `S3_PORT`: S3 service port (default: `9000`)
 - `S3_ADMIN_PORT`: Loopback management port for a server started by this harness (default: `9001`). The runner uses curl with `--aws-sigv4` to create the alternate user and assign its policy there. It verifies the user with ListBuckets on the S3 endpoint.
-- `RUSTFS_ADMIN_ENDPOINT`: Trusted HTTP or HTTPS management origin for `DEPLOY_MODE=existing`. Omit it only for older servers that accept management calls on the S3 endpoint. With `RUSTFS_ADMIN_LEGACY_ON_S3=false`, an existing service requires this setting. A failed write is never retried against another endpoint.
-- `RUSTFS_ADMIN_LEGACY_ON_S3`: Set to `true` when running an older binary that only supports provisioning on the data endpoint.
+- `RUSTFS_ADMIN_ENDPOINT` points to the trusted Admin V5 management listener. Supply it for `DEPLOY_MODE=existing`. The S3 listener handles only the data-plane checks.
 
 ### Test Parameters
 

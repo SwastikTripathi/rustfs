@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -234,26 +235,23 @@ log_error() { printf '%s\n' "$*" >&2; }
         for nodeid in (prefix + "test_put_object", prefix + "test_post_bucket", "other.py::test_post_object_a"):
             self.assertEqual(scope(nodeid), "default:" + nodeid)
 
-    def test_legacy_server_is_selected_before_provisioning(self) -> None:
-        for mode in ("existing", "binary"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
-                env = {**os.environ, "DEPLOY_MODE": mode, "TMPDIR": root, "S3_HOST": "127.0.0.1",
-                       "S3_PORT": "19000", "S3_ENDPOINT": "http://127.0.0.1:19000"}
-                env.pop("RUSTFS_ADMIN_ENDPOINT", None)
-                env.pop("RUSTFS_ADMIN_LEGACY_ON_S3", None)
-                if mode == "binary":
-                    env["RUSTFS_ADMIN_LEGACY_ON_S3"] = "true"
-                subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", TLS_SETUP + '[[ "$ADMIN_ENDPOINT" == "$S3_ENDPOINT" ]]'],
-                    env=env, check=True, capture_output=True,
-                )
+    def test_new_binary_provisions_only_on_the_management_listener(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            env = {**os.environ, "DEPLOY_MODE": "binary", "TMPDIR": root, "S3_HOST": "127.0.0.1",
+                   "S3_PORT": "19000", "S3_ADMIN_PORT": "19001", "S3_ENDPOINT": "http://127.0.0.1:19000",
+                   "RUSTFS_ADMIN_LEGACY_ON_S3": "true"}
+            subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", TLS_SETUP + '[[ "$ADMIN_ENDPOINT" == *://127.0.0.1:19001 ]]'],
+                env=env, check=True, capture_output=True,
+            )
 
     def test_split_service_requires_an_explicit_management_origin(self) -> None:
-        for bad in (None, "", "file:///tmp", "https://me@host", "https://host/path", "http://host:99999",
+        for bad in (None, "", "http://127.0.0.1:9000/", "http://127.0.0.1:09000", "file:///tmp", "https://me@host", "https://host/path", "http://host:99999",
                     "http://host?query", "http://host#fragment", "http://["):
             with self.subTest(endpoint=bad):
                 env = {**os.environ, "DEPLOY_MODE": "existing", "S3_HOST": "127.0.0.1",
-                       "S3_ENDPOINT": "http://127.0.0.1:9000", "RUSTFS_ADMIN_LEGACY_ON_S3": "false"}
+                       "S3_ENDPOINT": "http://127.0.0.1:9000"}
+                env.pop("RUSTFS_ADMIN_LEGACY_ON_S3", None)
                 env.pop("RUSTFS_ADMIN_ENDPOINT", None)
                 if bad is not None:
                     env["RUSTFS_ADMIN_ENDPOINT"] = bad
@@ -269,18 +267,32 @@ log_error() { printf 'ERROR %s\n' "$*" >&2; }
 curl() {
     [[ "$1" == "--disable" && "$2" == "--cacert" && "$3" == "$S3_TLS_DIR/rustfs_cert.pem" ]] || return 1
     printf 'CALL %s\n' "$*" >> "$PROVISION_LOG"
-    if [[ "$FAIL_STAGE" == "add-user" && "$*" == *"/rustfs/admin/v3/add-user"* ]]; then
+    if [[ "$*" == *"-X POST"* ]]; then cat >>"$PROVISION_LOG.payloads"; fi
+    if [[ "$FAIL_STAGE" == "timeout" ]]; then return 28; fi
+    if [[ "$FAIL_STAGE" == "redirect" ]]; then printf '307'; return 0; fi
+    if [[ "$FAIL_STAGE" == "add-user" ]]; then
         printf '<Error xmlns="urn:s3"><Message>private-response</Message></Error>200'
         return 0
     fi
-    if [[ "$FAIL_STAGE" == "set-policy" && "$*" == *"/set-user-or-group-policy"* ]]; then
-        printf '{"message":"private-response"}403'
-        printf 'private-diagnostic' >&2
-        return 0
+    if [[ "$*" == *"/users?"* ]]; then
+        if [[ "$FAIL_STAGE" == conflict ]]; then printf '{"error":{}}409'; return 0; fi
+        printf '{"name":"users/alt+user&x","etag":"user-A"}200'
+    elif [[ "$*" == *"/users/alt%2Buser%26x" ]]; then
+        if [[ "$FAIL_STAGE" == recreate ]]; then printf '{"name":"users/alt+user&x","etag":"user-B"}200'; return 0; fi
+        printf '{"name":"users/alt+user&x","etag":"user-A"}200'
+    elif [[ "$*" == *"/policyBindings:search" ]]; then
+        if [[ "$FAIL_STAGE" == search ]]; then printf '{"policyBindings":[]}200'; return 0; fi
+        printf '{"policyBindings":[{"principal":"users/alt+user&x","policies":[],"etag":"original"}]}200'
+    elif [[ "$*" == *"/policyBindings:attach" ]]; then
+        if [[ "$FAIL_STAGE" == "set-policy" ]]; then
+            printf '{"message":"private-response"}403'
+            printf 'private-diagnostic' >&2
+            return 0
+        fi
+        printf '{"principal":"users/alt+user&x","policies":["policies/readwrite"]}200'
+    else
+        return 1
     fi
-    if [[ "$FAIL_STAGE" == "redirect" ]]; then printf '307'; return 0; fi
-    if [[ "$FAIL_STAGE" == "timeout" ]]; then return 28; fi
-    printf '200'
 }
 awscurl() {
     [[ "$REQUESTS_CA_BUNDLE" == "$S3_TLS_DIR/rustfs_cert.pem" && "$1" == "--fail-with-body" ]] || return 1
@@ -316,24 +328,37 @@ awscurl() {
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("Alt user provisioned successfully", ok.stdout)
             calls = call_log.read_text().splitlines()
-            self.assertEqual(len(calls), 3)
-            for call in calls[:2]:
-                self.assertTrue(call.split()[-1].startswith("https://management.example.test:8443/rustfs/admin/v3/"))
+            self.assertEqual(len(calls), 5)
+            for call in calls[:4]:
+                self.assertTrue(call.split()[-1].startswith("https://management.example.test:8443/rustfs/admin/v5/"))
                 self.assertIn("--aws-sigv4 aws:amz:us-east-1:s3", call)
                 self.assertNotIn("--location", call)
-                self.assertIn("-X PUT", call)
-            self.assertEqual(calls[2].split()[-1], "https://127.0.0.1:9000/")
-            self.assertIn('/rustfs/admin/v3/add-user?accessKey=alt%2Buser%26x', calls[0])
-            payload, _ = json.JSONDecoder().raw_decode(calls[0].split(" -d ", 1)[1])
-            self.assertEqual(payload, {"secretKey": base_env["S3_ALT_SECRET_KEY"], "status": "enabled"})
-            self.assertTrue(calls[1].endswith('?isGroup=false&policyName=readwrite&userOrGroup=alt%2Buser%26x'))
+                if call == calls[2]:
+                    self.assertIn("-X GET", call)
+                else:
+                    self.assertIn("-X POST", call)
+                    self.assertIn("--data-binary @-", call)
+                self.assertNotIn(base_env["S3_ALT_SECRET_KEY"], call)
+            self.assertEqual(calls[4].split()[-1], "https://127.0.0.1:9000/")
+            self.assertRegex(calls[0], r"/users\?userId=alt%2Buser%26x&requestId=[a-f0-9-]{36}$")
+            self.assertTrue(calls[1].endswith("/policyBindings:search"))
+            self.assertTrue(calls[2].endswith("/users/alt%2Buser%26x"))
+            self.assertTrue(calls[3].endswith("/policyBindings:attach"))
+            payloads = [json.loads(line) for line in Path(str(call_log) + ".payloads").read_text().splitlines()]
+            self.assertEqual(payloads[0], {"secretKey": base_env["S3_ALT_SECRET_KEY"]})
+            self.assertEqual(payloads[1], {"principals": ["users/alt+user&x"]})
+            self.assertRegex(payloads[2].pop("requestId"), r"^[a-f0-9-]{36}$")
+            self.assertEqual(payloads[2], {"principal": "users/alt+user&x", "policies": ["policies/readwrite"], "etag": "original"})
 
             for count, stage, message in (
                 (1, "add-user", "Failed to add alt user"),
                 (1, "timeout", "Failed to add alt user"),
                 (1, "redirect", "Failed to add alt user"),
-                (2, "set-policy", "Failed to set user policy"),
-                (3, "list-buckets", "Alt user cannot list buckets"),
+                (1, "conflict", "Failed to add alt user"),
+                (2, "search", "Failed to read user policy"),
+                (3, "recreate", "Failed to confirm alt user identity"),
+                (4, "set-policy", "Failed to set user policy"),
+                (5, "list-buckets", "Alt user cannot list buckets"),
             ):
                 with self.subTest(stage=stage):
                     fail_log = Path(directory) / f"fail-{stage}.log"
@@ -347,7 +372,9 @@ awscurl() {
                     self.assertIn(message, res.stderr)
                     self.assertNotIn("private-response", res.stderr + res.stdout)
                     self.assertNotIn("private-diagnostic", res.stderr + res.stdout)
-                    self.assertEqual(fail_log.read_text().splitlines(), calls[:count])
+                    def stable(rows):
+                        return [re.sub(r"requestId=[a-f0-9-]{36}", "requestId=<id>", row) for row in rows]
+                    self.assertEqual(stable(fail_log.read_text().splitlines()), stable(calls[:count]))
                     self.assertNotIn("Alt user provisioned successfully", res.stdout)
 
     def test_ssec_plaintext_default_is_limited_to_plaintext_fixtures(self) -> None:
