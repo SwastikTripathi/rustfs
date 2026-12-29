@@ -268,6 +268,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         PublicRouteKind::OidcBootstrap,
         RouteRiskLevel::Sensitive,
     ),
+    public(
+        HttpMethod::Post,
+        "/rustfs/admin/auth/v5/oidc/backchannel-logout/{provider_id}",
+        PublicRouteKind::OidcBootstrap,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Post, "/rustfs/admin/media/v5/speedTest", HEALTH_INFO, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/media/v5/speedTest", HEALTH_INFO, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/media/v5/inspectData", INSPECT_DATA, RouteRiskLevel::High),

@@ -181,6 +181,11 @@ pub fn register_oidc_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
     )?;
     r.insert(Method::GET, "/rustfs/admin/auth/v5/oidc/logout", AdminOperation(&OidcLogoutHandler {}))?;
     r.insert(
+        Method::POST,
+        "/rustfs/admin/auth/v5/oidc/backchannel-logout/{provider_id}",
+        AdminOperation(&OidcBackchannelLogoutHandler {}),
+    )?;
+    r.insert(
         Method::GET,
         &format!("{ADMIN_PREFIX}/v3/oidc/providers"),
         AdminOperation(&ListOidcProvidersHandler {}),
@@ -229,19 +234,23 @@ pub fn register_oidc_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
     Ok(())
 }
 
-/// Browser navigation is restricted to the four bootstrap routes. Provider
-/// configuration always belongs to the signed management API.
-pub(crate) fn is_v5_oidc_path(path: &str) -> bool {
+/// The IdP posts logout notifications. Only the browser bootstrap routes accept GET.
+pub(crate) fn is_v5_oidc_request(method: &Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/rustfs/admin/auth/v5/oidc/") else {
         return false;
     };
-    matches!(rest, "providers" | "logout")
-        || rest.split_once('/').is_some_and(|(operation, id)| {
-            matches!(operation, "authorize" | "callback")
-                && !id.is_empty()
-                && id.len() <= 255
-                && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        })
+    match *method {
+        Method::GET => {
+            matches!(rest, "providers" | "logout")
+                || rest.split_once('/').is_some_and(|(operation, id)| {
+                    matches!(operation, "authorize" | "callback") && id.len() <= 255 && is_valid_provider_id(id)
+                })
+        }
+        Method::POST => rest
+            .strip_prefix("backchannel-logout/")
+            .is_some_and(|id| id.len() <= 255 && is_valid_provider_id(id)),
+        _ => false,
+    }
 }
 
 /// Public OIDC requests are authenticated by the provider protocol.
@@ -839,7 +848,7 @@ fn derive_callback_uri_with_redirect_policy(
         return Ok(uri.clone());
     }
 
-    let callback_path = if is_v5_oidc_path(req.uri().path()) {
+    let callback_path = if is_v5_oidc_request(req.method(), req.uri().path()) {
         format!("{}/rustfs/admin/auth/v5/oidc/callback/{provider_id}", req.console_api_prefix())
     } else {
         oidc_callback_path_under(req.console_api_prefix(), provider_id)
@@ -1588,10 +1597,26 @@ mod tests {
     }
 
     #[test]
+    fn v5_logout_accepts_only_the_provider_post() {
+        let prefix = "/rustfs/admin/auth/v5/oidc/backchannel-logout/";
+        for id in ["example-1", "sso_2", &"x".repeat(255)] {
+            let path = format!("{prefix}{id}");
+            assert!(is_v5_oidc_request(&Method::POST, &path));
+            assert!(!is_v5_oidc_request(&Method::GET, &path));
+            assert!(!is_v5_oidc_request(&Method::PUT, &path));
+        }
+        for id in ["", "a/b", "a/", "a%2fb", "..", &"x".repeat(256)] {
+            assert!(!is_v5_oidc_request(&Method::POST, &format!("{prefix}{id}")));
+        }
+        assert!(!is_v5_oidc_request(&Method::POST, "/rustfs/admin/auth/v5/oidc/logout"));
+        assert!(!is_v5_oidc_request(&Method::POST, "/minio/admin/auth/v5/oidc/backchannel-logout/default"));
+    }
+
+    #[test]
     fn v5_bootstrap_matches_only_a_single_provider_segment() {
         for suffix in ["providers", "authorize/okta", "callback/sso_2", "logout"] {
-            assert!(is_v5_oidc_path(&format!("/rustfs/admin/auth/v5/oidc/{suffix}")));
-            assert!(!is_v5_oidc_path(&format!("/minio/admin/auth/v5/oidc/{suffix}")));
+            assert!(is_v5_oidc_request(&Method::GET, &format!("/rustfs/admin/auth/v5/oidc/{suffix}")));
+            assert!(!is_v5_oidc_request(&Method::GET, &format!("/minio/admin/auth/v5/oidc/{suffix}")));
         }
         for suffix in [
             "config",
@@ -1602,7 +1627,7 @@ mod tests {
             "callback/..",
             "authorize/a?",
         ] {
-            assert!(!is_v5_oidc_path(&format!("/rustfs/admin/auth/v5/oidc/{suffix}")));
+            assert!(!is_v5_oidc_request(&Method::GET, &format!("/rustfs/admin/auth/v5/oidc/{suffix}")));
         }
     }
 

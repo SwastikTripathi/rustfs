@@ -176,6 +176,7 @@ fn is_oidc_sensitive_query_path(path: &str) -> bool {
                 || has_path_prefix(path, "/v3/oidc/backchannel-logout")
                 || path.starts_with("/auth/v5/oidc/callback/")
                 || has_path_prefix(path, "/auth/v5/oidc/logout")
+                || has_path_prefix(path, "/auth/v5/oidc/backchannel-logout")
         })
 }
 
@@ -429,7 +430,7 @@ impl ListenerBoundaryLayer {
         if admin {
             return !(v5 && has_path_prefix(path, MINIO_ADMIN_PREFIX))
                 && (!has_path_prefix(path, "/rustfs/admin/auth")
-                    || (request.method() == Method::GET && crate::admin::handlers::oidc::is_v5_oidc_path(path)))
+                    || crate::admin::handlers::oidc::is_v5_oidc_request(request.method(), path))
                 && !has_path_prefix(path, "/minio/admin/auth");
         }
         // The embedded Console signs its version request. Keep this exception
@@ -510,7 +511,7 @@ where
         let v5 = crate::admin::route_table::is_admin_v5_path(request.uri().path());
         let head = request.method() == Method::HEAD;
         let permitted = self.boundary.permits(&request);
-        let oidc = crate::admin::handlers::oidc::is_v5_oidc_path(request.uri().path());
+        let oidc = crate::admin::handlers::oidc::is_v5_oidc_request(request.method(), request.uri().path());
         let route = self.boundary.metric_route(&request, permitted, v5);
         let role = self.boundary.role;
         let start = Instant::now();
@@ -2803,6 +2804,14 @@ pub(in crate::server) mod tests {
             ("GET", "/rustfs/admin/auth/login", [false; 4]),
             ("GET", "/rustfs/admin/auth/v5/oidc/providers", [false, false, true, true]),
             ("POST", "/rustfs/admin/auth/v5/oidc/providers", [false; 4]),
+            (
+                "POST",
+                "/rustfs/admin/auth/v5/oidc/backchannel-logout/default",
+                [false, false, true, true],
+            ),
+            ("GET", "/rustfs/admin/auth/v5/oidc/backchannel-logout/default", [false; 4]),
+            ("POST", "/minio/admin/auth/v5/oidc/backchannel-logout/default", [false; 4]),
+            ("POST", "/rustfs/admin/auth/v5/oidc/backchannel-logout/a/b", [false; 4]),
             ("GET", "/rustfs/admin/auth/v5/oidc/config", [false; 4]),
             ("GET", "/minio/admin/auth/v5/oidc/providers", [false; 4]),
             ("GET", "/rustfs/admin/peer/v5/siteReplication/join", [false, false, true, true]),
@@ -4987,6 +4996,7 @@ pub(in crate::server) mod tests {
             ("/rustfs/admin/auth/v5/oidc/callback/default", "code"),
             ("/rustfs/admin/auth/v5/oidc/callback/default", "state"),
             ("/rustfs/admin/auth/v5/oidc/logout", "logout_token"),
+            ("/rustfs/admin/auth/v5/oidc/backchannel-logout/default", "logout_token"),
             ("/rustfs/admin/media/v5/objectZipDownloads/example.zip", "token"),
         ] {
             let uri = format!("{path}?{key}=sensitive").parse().unwrap();
