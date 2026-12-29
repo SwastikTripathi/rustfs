@@ -115,7 +115,15 @@ async fn oidc_backchannel_logout_reaches_the_form_handler_without_sigv4() {
             let (status, headers, body) = answer_request_full(&stack, request).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
             assert_eq!(headers[http::header::CACHE_CONTROL], "no-store");
-            assert!(body.is_empty());
+            if prefix == "/rustfs/admin/auth/v5" {
+                assert_eq!(headers[http::header::CONTENT_TYPE], "application/json");
+                let error: serde_json::Value = serde_json::from_str(&body).expect("V5 logout error");
+                assert_eq!(error["error"]["code"], 400);
+                assert_eq!(error["error"]["status"], "INVALID_ARGUMENT");
+                assert_eq!(error["error"]["details"][0]["reason"], "INVALID_REQUEST");
+            } else {
+                assert!(body.is_empty());
+            }
         }
     }
 }
