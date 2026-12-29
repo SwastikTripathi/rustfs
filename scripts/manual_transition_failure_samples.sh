@@ -18,6 +18,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/manual_transition_v5.sh"
+
 ENDPOINT=""
 ADMIN_TOKEN=""
 ACCESS_KEY=""
@@ -43,18 +45,18 @@ Usage:
   scripts/manual_transition_failure_samples.sh --endpoint <admin-api> --sample <label:job-id[:expected_reason]> [options]
 
 Required for real runs:
-  --endpoint              Admin endpoint base, e.g. https://127.0.0.1:9000
+  --endpoint              Admin endpoint base, e.g. https://127.0.0.1:9001
   --sample                Failure sample spec. Repeatable. Example: auth:<job-id>:RemoteAuth
 
 Optional:
-  --admin-token           Bearer token for /admin/v3 endpoints
+  Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for Admin V5 requests.
   --access-key            Access key for SigV4-signed admin/metrics calls
   --secret-key            Secret key for SigV4-signed admin/metrics calls
   --aws-sigv4-scope       curl --aws-sigv4 scope, default aws:amz:us-east-1:s3
   --log-glob              Log glob to scan, default /var/log/rustfs/*.log
-  --metric-types          /admin/v3/metrics type flags, default 1
-  --metric-samples        /admin/v3/metrics sample count, default 1
-  --metric-interval       /admin/v3/metrics interval query param
+  --metric-types          /admin/media/v5/realtime type flags, default 1
+  --metric-samples        /admin/media/v5/realtime sample count, default 1
+  --metric-interval       /admin/media/v5/realtime interval query param
   --bucket                Optional bucket filter for focused log output
   --min-distinct-reasons  Minimum distinct tier failure reasons required, default 2
   --out-dir               Artifact output dir
@@ -69,7 +71,7 @@ Output:
 
 Typical #1509 evidence target:
   scripts/manual_transition_failure_samples.sh \
-    --endpoint https://127.0.0.1:9000 \
+    --endpoint https://127.0.0.1:9001 \
     --access-key "$ACCESS_KEY" \
     --secret-key "$SECRET_KEY" \
     --sample auth:<JOB_ID_AUTH>:RemoteAuth \
@@ -170,6 +172,10 @@ validate_args() {
     echo "ERROR: --admin-token cannot be combined with --access-key/--secret-key" >&2
     exit 1
   fi
+  if [[ -n "$ADMIN_TOKEN" ]]; then
+    echo "ERROR: Admin V5 requires SigV4 credentials" >&2
+    exit 1
+  fi
   if [[ -n "$ACCESS_KEY" && -z "$SECRET_KEY" || -z "$ACCESS_KEY" && -n "$SECRET_KEY" ]]; then
     echo "ERROR: --access-key and --secret-key must be provided together" >&2
     exit 1
@@ -213,20 +219,11 @@ sample_expected_reason() {
 }
 
 curl_json() {
-  local path="$1"
-  local out_file="$2"
-  local url="${ENDPOINT%/}${path}"
-  local args=(-fsS)
-  if [[ -n "$ADMIN_TOKEN" ]]; then
-    args+=(-H "Authorization: Bearer ${ADMIN_TOKEN}")
-  elif [[ -n "$ACCESS_KEY" ]]; then
-    args+=(--aws-sigv4 "$AWS_SIGV4_SCOPE" --user "${ACCESS_KEY}:${SECRET_KEY}")
-  fi
-  curl "${args[@]}" "$url" > "$out_file"
+  curl_admin GET "${ENDPOINT%/}$1" > "$2"
 }
 
 metrics_path() {
-  local path="/rustfs/admin/v3/metrics?types=${METRIC_TYPES}&n=${METRIC_SAMPLES}"
+  local path="/rustfs/admin/media/v5/realtime?types=${METRIC_TYPES}&n=${METRIC_SAMPLES}"
   if [[ -n "$METRIC_INTERVAL" ]]; then
     path="${path}&interval=${METRIC_INTERVAL}"
   fi
@@ -333,7 +330,7 @@ write_command_notes() {
   cat >"${OUT_DIR}/commands.txt" <<COMMANDS
 # Re-run this evidence capture
 scripts/manual_transition_failure_samples.sh --endpoint ${ENDPOINT} --min-distinct-reasons ${MIN_DISTINCT_REASONS} --out-dir ${OUT_DIR} \\
-$(if [[ -n "$ADMIN_TOKEN" ]]; then printf '  --admin-token <ADMIN_TOKEN> \\\n'; elif [[ -n "$ACCESS_KEY" ]]; then printf '  --access-key <ACCESS_KEY> --secret-key <SECRET_KEY> \\\n'; fi)
+$(if [[ -n "$ACCESS_KEY" ]]; then printf '  --access-key <ACCESS_KEY> --secret-key <SECRET_KEY> \\\n'; fi)
 $(printf '  --sample %q \\\n' "${SAMPLES[@]}")
 
 # Per-job deep dive
@@ -356,7 +353,7 @@ collect_sample() {
   logs_file="${sample_dir}/log_events.json"
   mkdir -p "$sample_dir"
 
-  curl_json "/rustfs/admin/v3/ilm/transition/jobs/${job_id}" "$status_file"
+  curl_json "/rustfs/admin/v5/transitionJobs/${job_id}?view=DETAIL" "$status_file"
   curl_json "$(metrics_path)" "$metrics_file"
   collect_logs "$job_id" "$logs_file"
 

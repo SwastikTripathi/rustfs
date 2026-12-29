@@ -16,7 +16,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-bash -n "$MIXED_MATRIX" "$SOAK_MATRIX" "$MIXED_RUNBOOK" "$STRESS_RUNBOOK" "$FAILURE_SAMPLES" "$MIXED_DOCKER_HARNESS"
+for script in "$SCRIPT_DIR"/manual_transition_*.sh; do
+  bash -n "$script"
+done
 
 if "$MIXED_MATRIX" \
   --endpoint http://127.0.0.1:9000 \
@@ -49,9 +51,9 @@ rg -q "read/write percentages must sum to 100" "$TMP_DIR/bad-soak.err"
 
 rg -qx "phase,old_pct,new_pct,duration_min,concurrency,object_count,read_ratio,gate,admin_check" "$TMP_DIR/mixed/mixed_rollout_matrix.csv"
 rg -q "# check-request-only" "$TMP_DIR/mixed/run_phase_commands.sh"
-rg -q "/rustfs/admin/v3/ilm/transition/jobs/<JOB_ID_request-only_c2_q3k>" "$TMP_DIR/mixed/run_phase_commands.sh"
-rg -q "/rustfs/admin/v3/metrics\\?types=1&n=1" "$TMP_DIR/mixed/run_phase_commands.sh"
-rg -q "manual_transition_journal_audit.sh --endpoint http://127.0.0.1:9000 --job-id \"<JOB_ID_request-only_c2_q3k>\" --sys-bucket .rustfs.sys" "$TMP_DIR/mixed/run_phase_commands.sh"
+rg -q "/rustfs/admin/v5/transitionJobs/<JOB_ID_request-only_c2_q3k>\\?view=DETAIL" "$TMP_DIR/mixed/run_phase_commands.sh"
+rg -q "/rustfs/admin/media/v5/realtime\\?types=1&n=1" "$TMP_DIR/mixed/run_phase_commands.sh"
+rg -Fq 'manual_transition_journal_audit.sh --endpoint http://127.0.0.1:9000 --job-id "<JOB_ID_request-only_c2_q3k>" --mc-alias "$MC_ALIAS" --sys-bucket .rustfs.sys' "$TMP_DIR/mixed/run_phase_commands.sh"
 
 "$SOAK_MATRIX" \
   --endpoint http://127.0.0.1:9000 \
@@ -92,20 +94,20 @@ rg -q "put-lifecycle" "$TMP_DIR/mixed-runbook/run_mixed_rollout_plan.sh"
 rg -q "put-object" "$TMP_DIR/mixed-runbook/run_mixed_rollout_plan.sh"
 rg -q "head-object" "$TMP_DIR/mixed-runbook/run_mixed_rollout_plan.sh"
 
-if bash "$MIXED_RUNBOOK" --endpoint http://127.0.0.1:9000 --access-key hotadmin --dry-run >/tmp/manual_transition_mixed_runbook.err 2>&1; then
+if bash "$MIXED_RUNBOOK" --endpoint http://127.0.0.1:9000 --access-key hotadmin --dry-run >"$TMP_DIR"/manual_transition_mixed_runbook.err 2>&1; then
   echo "mixed rollout runbook should fail when SigV4 credentials are incomplete" >&2
   exit 1
 fi
-if ! rg -q "ERROR: --access-key and --secret-key must be provided together" /tmp/manual_transition_mixed_runbook.err; then
+if ! rg -q "ERROR: --access-key and --secret-key must be provided together" "$TMP_DIR"/manual_transition_mixed_runbook.err; then
   echo "mixed rollout runbook missing incomplete SigV4 credential guard output" >&2
   exit 1
 fi
 
-if bash "$MIXED_RUNBOOK" --endpoint http://127.0.0.1:9000 --admin-token token --access-key hotadmin --secret-key hotsecret --dry-run >/tmp/manual_transition_mixed_runbook.err 2>&1; then
+if bash "$MIXED_RUNBOOK" --endpoint http://127.0.0.1:9000 --admin-token token --access-key hotadmin --secret-key hotsecret --dry-run >"$TMP_DIR"/manual_transition_mixed_runbook.err 2>&1; then
   echo "mixed rollout runbook should reject mixed bearer and SigV4 credentials" >&2
   exit 1
 fi
-if ! rg -q "ERROR: --admin-token cannot be combined with --access-key/--secret-key" /tmp/manual_transition_mixed_runbook.err; then
+if ! rg -q "ERROR: --admin-token cannot be combined with --access-key/--secret-key" "$TMP_DIR"/manual_transition_mixed_runbook.err; then
   echo "mixed rollout runbook missing mixed credential guard output" >&2
   exit 1
 fi
@@ -164,20 +166,20 @@ rg -q "report_unknown_failure" "$TMP_DIR/stress-runbook/run_nightly_stress_plan.
 rg -q "Manual transition nightly/stress stress-runbook" "$TMP_DIR/stress-runbook/manual_transition_nightly_stress_runbook.md"
 rg -q "SOAK_MATRIX_CSV='$TMP_DIR/stress-runbook/nightly_soak_matrix.csv'" "$TMP_DIR/stress-runbook/run_nightly_stress_plan.sh"
 
-if bash "$STRESS_RUNBOOK" --endpoint http://127.0.0.1:9000 --access-key hotadmin --dry-run >/tmp/manual_transition_stress_runbook.err 2>&1; then
+if bash "$STRESS_RUNBOOK" --endpoint http://127.0.0.1:9000 --access-key hotadmin --dry-run >"$TMP_DIR"/manual_transition_stress_runbook.err 2>&1; then
   echo "nightly stress runbook should fail when SigV4 credentials are incomplete" >&2
   exit 1
 fi
-if ! rg -q "ERROR: --access-key and --secret-key must be provided together" /tmp/manual_transition_stress_runbook.err; then
+if ! rg -q "ERROR: --access-key and --secret-key must be provided together" "$TMP_DIR"/manual_transition_stress_runbook.err; then
   echo "nightly stress runbook missing incomplete SigV4 credential guard output" >&2
   exit 1
 fi
 
-if bash "$STRESS_RUNBOOK" --endpoint http://127.0.0.1:9000 --admin-token token --access-key hotadmin --secret-key hotsecret --dry-run >/tmp/manual_transition_stress_runbook.err 2>&1; then
+if bash "$STRESS_RUNBOOK" --endpoint http://127.0.0.1:9000 --admin-token token --access-key hotadmin --secret-key hotsecret --dry-run >"$TMP_DIR"/manual_transition_stress_runbook.err 2>&1; then
   echo "nightly stress runbook should reject mixed bearer and SigV4 credentials" >&2
   exit 1
 fi
-if ! rg -q "ERROR: --admin-token cannot be combined with --access-key/--secret-key" /tmp/manual_transition_stress_runbook.err; then
+if ! rg -q "ERROR: --admin-token cannot be combined with --access-key/--secret-key" "$TMP_DIR"/manual_transition_stress_runbook.err; then
   echo "nightly stress runbook missing mixed credential guard output" >&2
   exit 1
 fi
@@ -219,22 +221,22 @@ for runs in 1 8 100; do
   fi
 done
 
-bash "$FAILURE_SAMPLES" --help >/tmp/manual_transition_failure_samples.help
-rg -q "Usage:" /tmp/manual_transition_failure_samples.help
-bash "$MIXED_DOCKER_HARNESS" --help >/tmp/manual_transition_mixed_version_docker_harness.help
-rg -q "mixed_version_docker_harness" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q -- "--old-image" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q -- "--new-image" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q -- "--rollback-phase" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q -- "--old-node-phase" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q -- "--no-rollback" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q "strict_mixed_rollout_pass" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q "baseline_tiered_storage_pass" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q "blocked_manual_api_not_implemented" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q "blocked_cluster_readiness_failed" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q "blocked_manual_job_preempted_by_lifecycle_queue" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q "OLD_NODE_PHASE" /tmp/manual_transition_mixed_version_docker_harness.help
-rg -q "FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT" /tmp/manual_transition_mixed_version_docker_harness.help
+bash "$FAILURE_SAMPLES" --help >"$TMP_DIR"/manual_transition_failure_samples.help
+rg -q "Usage:" "$TMP_DIR"/manual_transition_failure_samples.help
+bash "$MIXED_DOCKER_HARNESS" --help >"$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q "mixed_version_docker_harness" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q -- "--old-image" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q -- "--new-image" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q -- "--rollback-phase" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q -- "--old-node-phase" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q -- "--no-rollback" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q "strict_mixed_rollout_pass" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q "baseline_tiered_storage_pass" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q "blocked_manual_api_not_implemented" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q "blocked_cluster_readiness_failed" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q "blocked_manual_job_preempted_by_lifecycle_queue" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q "OLD_NODE_PHASE" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
+rg -q "FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT" "$TMP_DIR"/manual_transition_mixed_version_docker_harness.help
 
 # Check the actual HTTP clients against loopback listeners without Docker or a real mc profile.
 "${RUSTFS_PYTHON_BIN:-python3}" - "$MIXED_DOCKER_HARNESS" "$PROJECT_ROOT/scripts/test/decommission_validation.sh" "$TMP_DIR" <<'PY'
@@ -295,38 +297,38 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as data, ThreadingHTTPServe
     admin.shutdown()
 PY
 
-if bash "$FAILURE_SAMPLES" --endpoint http://127.0.0.1:9000 --sample >/tmp/manual_transition_failure_samples.err 2>&1; then
+if bash "$FAILURE_SAMPLES" --endpoint http://127.0.0.1:9000 --sample >"$TMP_DIR"/manual_transition_failure_samples.err 2>&1; then
   echo "failure samples script should fail when --sample has no value" >&2
   exit 1
 fi
-if ! rg -q "ERROR: missing value for --sample" /tmp/manual_transition_failure_samples.err; then
+if ! rg -q "ERROR: missing value for --sample" "$TMP_DIR"/manual_transition_failure_samples.err; then
   echo "failure samples script missing missing-value guard for --sample" >&2
   exit 1
 fi
 
-if bash "$FAILURE_SAMPLES" --endpoint http://127.0.0.1:9000 --min-distinct-reasons 0 --dry-run >/tmp/manual_transition_failure_samples.err 2>&1; then
+if bash "$FAILURE_SAMPLES" --endpoint http://127.0.0.1:9000 --min-distinct-reasons 0 --dry-run >"$TMP_DIR"/manual_transition_failure_samples.err 2>&1; then
   echo "failure samples script should fail on invalid --min-distinct-reasons" >&2
   exit 1
 fi
-if ! rg -q "ERROR: --min-distinct-reasons must be a positive integer" /tmp/manual_transition_failure_samples.err; then
+if ! rg -q "ERROR: --min-distinct-reasons must be a positive integer" "$TMP_DIR"/manual_transition_failure_samples.err; then
   echo "failure samples script missing invalid --min-distinct-reasons guard output" >&2
   exit 1
 fi
 
-if bash "$FAILURE_SAMPLES" --endpoint http://127.0.0.1:9000 --access-key hotadmin --dry-run >/tmp/manual_transition_failure_samples.err 2>&1; then
+if bash "$FAILURE_SAMPLES" --endpoint http://127.0.0.1:9000 --access-key hotadmin --dry-run >"$TMP_DIR"/manual_transition_failure_samples.err 2>&1; then
   echo "failure samples script should fail when SigV4 credentials are incomplete" >&2
   exit 1
 fi
-if ! rg -q "ERROR: --access-key and --secret-key must be provided together" /tmp/manual_transition_failure_samples.err; then
+if ! rg -q "ERROR: --access-key and --secret-key must be provided together" "$TMP_DIR"/manual_transition_failure_samples.err; then
   echo "failure samples script missing incomplete SigV4 credential guard output" >&2
   exit 1
 fi
 
-if bash "$FAILURE_SAMPLES" --endpoint http://127.0.0.1:9000 --admin-token token --access-key hotadmin --secret-key hotsecret --dry-run >/tmp/manual_transition_failure_samples.err 2>&1; then
+if bash "$FAILURE_SAMPLES" --endpoint http://127.0.0.1:9000 --admin-token token --access-key hotadmin --secret-key hotsecret --dry-run >"$TMP_DIR"/manual_transition_failure_samples.err 2>&1; then
   echo "failure samples script should reject mixed bearer and SigV4 credentials" >&2
   exit 1
 fi
-if ! rg -q "ERROR: --admin-token cannot be combined with --access-key/--secret-key" /tmp/manual_transition_failure_samples.err; then
+if ! rg -q "ERROR: --admin-token cannot be combined with --access-key/--secret-key" "$TMP_DIR"/manual_transition_failure_samples.err; then
   echo "failure samples script missing mixed credential guard output" >&2
   exit 1
 fi
@@ -344,3 +346,113 @@ rg -q "Manual transition failure attribution sample plan" "$TMP_DIR/failure-samp
 rg -q "auth:<JOB_ID_AUTH>:<expected_reason_key>" "$TMP_DIR/failure-samples/sample_plan.md"
 rg -q -- "--access-key <ACCESS_KEY> --secret-key <SECRET_KEY>" "$TMP_DIR/failure-samples/commands.txt"
 rg -q -- "--min-distinct-reasons 2" "$TMP_DIR/failure-samples/commands.txt"
+
+# Run the emitted plan with a lost create response. Resuming may replay the
+# original V5 request, but a confirmed job can only be observed via GET.
+runner="$TMP_DIR/stress-runbook/run_nightly_stress_plan.sh"
+bash -n "$TMP_DIR/mixed-runbook/run_mixed_rollout_plan.sh"
+bash -n "$runner"
+if rg -q '/(rustfs|minio)/admin/v[34]/' "$TMP_DIR"/{mixed,soak,mixed-runbook,stress-runbook}/*.sh; then
+  echo "new runbooks must only use the V5 listener" >&2
+  exit 1
+fi
+mkdir -p "$TMP_DIR/bin"
+cat > "$TMP_DIR/bin/curl" <<'CURL'
+#!/usr/bin/env bash
+set -euo pipefail
+method= url= body= signed= fail=
+while (( $# )); do
+  case "$1" in
+    --aws-sigv4) signed=1; shift 2 ;;
+    --fail|--fail-with-body) fail=1; shift ;;
+    -X) method="$2"; shift 2 ;;
+    --data-binary) body="$2"; shift 2 ;;
+    http*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+[[ -n "$signed" && -n "$fail" ]]
+case "$method $url" in
+  "GET http://127.0.0.1:9000/rustfs/admin/v5/cluster")
+    printf '{"deploymentId":"%s"}\n' "${DEPLOYMENT:-11223344-5566-4789-8abc-123456789abc}"; exit 0 ;;
+  "GET http://127.0.0.1:9000/rustfs/admin/v5/account")
+    printf '{"identityType":"%s"}\n' "${IDENTITY:-IAM}"; exit 0 ;;
+esac
+printf '%s %s\n' "$method" "$url" >>"$TRACE"
+job=50d02b11-a880-4f23-ae5f-1bd47d2b53a0
+case "$method $url" in
+  "PUT http://127.0.0.1:19000/manual-transition"*|"HEAD http://127.0.0.1:19000/manual-transition"*)
+    printf '200\n' ;;
+  "POST http://127.0.0.1:9000/rustfs/admin/v5/transitionJobs?requestId="*)
+    if [[ -n "${MIXED_PROBE:-}" ]]; then
+      jq -e '.tier == "archive" and .maxObjects == 3000 and .maxDurationSeconds == 60' <<<"$body" >/dev/null
+    else
+      jq -e '.mode == "ASYNC" and .bucket == "manual-transition" and (.prefix | length > 0) and .dryRun == false and .maxObjects == 100000 and .maxDurationSeconds == 60 and (has("tier") | not)' <<<"$body" >/dev/null
+    fi
+    if [[ -n "${FAIL_POST:-}" ]]; then exit "$FAIL_POST"; fi
+    printf '{"name":"transitionJobs/%s"}\n' "$job" ;;
+  "GET http://127.0.0.1:9000/rustfs/admin/v5/transitionJobs/$job?view=DETAIL")
+    printf '{"job_id":"%s","status":"%s","report":{"enqueued":1,"transition_completed":1},"queue_snapshot":{}}\n' "$job" "${MOCK_STATUS:-completed}" ;;
+  *) exit 1 ;;
+esac
+CURL
+chmod +x "$TMP_DIR/bin/curl"
+(
+  export PATH="$TMP_DIR/bin:$PATH" TRACE="$TMP_DIR/trace"
+  for error in 52 22; do
+    if FAIL_POST="$error" bash "$runner" >"$TMP_DIR/failed.out" 2>&1; then
+      echo "a failed or indeterminate create must stop the row" >&2
+      exit 1
+    fi
+  done
+  if AWS_SESSION_TOKEN=rotated bash "$runner" >"$TMP_DIR/session.out" 2>&1 ||
+      IDENTITY=SERVICE_ACCOUNT bash "$runner" >"$TMP_DIR/delegated.out" 2>&1 ||
+      DEPLOYMENT=88111111-5566-4789-8abc-123456789abc bash "$runner" >"$TMP_DIR/foreign.out" 2>&1; then
+    echo "a changed or unverifiable claim identity must stop recovery" >&2
+    exit 1
+  fi
+  test "$(wc -l <"$TRACE")" -eq 2
+  bash "$runner" >"$TMP_DIR/replay.out"
+  bash "$runner" >"$TMP_DIR/resume.out"
+  test "$(grep -c '^POST ' "$TRACE")" -eq 3
+  test "$(grep '^POST ' "$TRACE" | sort -u | wc -l)" -eq 1
+  test "$(grep -c '^GET ' "$TRACE")" -eq 2
+  grep -Eq 'requestId=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' "$TRACE"
+  sed 's/^JOB_PREFIX=.*/JOB_PREFIX=changed/' "$runner" >"$TMP_DIR/stress-runbook/changed-plan.sh"
+  if bash "$TMP_DIR/stress-runbook/changed-plan.sh" >"$TMP_DIR/changed.out" 2>&1; then
+    echo "a saved request cannot silently change scope" >&2
+    exit 1
+  fi
+  test "$(wc -l <"$TRACE")" -eq 5
+)
+
+(
+  export PATH="$TMP_DIR/bin:$PATH" TRACE="$TMP_DIR/rows" AWS_ACCESS_KEY_ID=test-user AWS_SECRET_ACCESS_KEY=test-secret
+  "$STRESS_RUNBOOK" --endpoint http://127.0.0.1:9000 --window-spec quick:1:1:1:balanced,quick:1:2:2:balanced \
+    --soak-ratios balanced:70:30 --workload-sizes 4KiB --out-dir "$TMP_DIR/paired" --dry-run >/dev/null
+  bash "$TMP_DIR/paired/run_nightly_stress_plan.sh" >"$TMP_DIR/paired.out"
+  test "$(grep '^POST ' "$TRACE" | sort -u | wc -l)" -eq 2
+
+  export MIXED_PROBE=1 S3_ENDPOINT=http://127.0.0.1:19000 POLL_SECONDS=1
+  export IN_FLIGHT_ROLLBACK_HOOK="$TMP_DIR/bin/hook" HOOK_LOG="$TMP_DIR/hook.log"
+  printf '#!/usr/bin/env bash\necho invoked >> "$HOOK_LOG"\n' >"$IN_FLIGHT_ROLLBACK_HOOK"
+  chmod +x "$IN_FLIGHT_ROLLBACK_HOOK"
+  for size in 1m 3k; do
+    "$MIXED_RUNBOOK" --endpoint http://127.0.0.1:9000 --tier archive --phase-matrix canary:90:10:1 \
+      --concurrencies 2 --object-counts "$size" --out-dir "$TMP_DIR/mixed-$size" --dry-run >/dev/null
+  done
+  export TRACE="$TMP_DIR/mixed-trace"
+  if bash "$TMP_DIR/mixed-1m/run_mixed_rollout_plan.sh" >"$TMP_DIR/limit.out" 2>&1; then
+    echo "a job exceeding V5 limits must fail before seeding objects" >&2
+    exit 1
+  fi
+  rg -q '1\.\.100000' "$TMP_DIR/limit.out"
+  test ! -e "$TRACE"
+  for state in running running completed; do
+    MOCK_STATUS="$state" bash "$TMP_DIR/mixed-3k/run_mixed_rollout_plan.sh" >"$TMP_DIR/mixed-probe.out"
+  done
+  test "$(wc -l <"$HOOK_LOG")" -eq 1
+  test "$(grep -c '^PUT ' "$TRACE")" -eq 3
+  test "$(grep -c '^POST ' "$TRACE")" -eq 1
+  test "$(grep -c '^GET ' "$TRACE")" -eq 3
+)

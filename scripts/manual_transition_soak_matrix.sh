@@ -18,7 +18,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 ENDPOINT=""
-ADMIN_TOKEN=""
 OUT_DIR=""
 WINDOW_SPEC="nightly-2h:120:16:5000:balanced,nightly-12h:720:24:8000:write-heavy,nightly-24h:1440:32:12000:read-heavy"
 SOAK_RATIOS="read-heavy:90:10,balanced:70:30,write-heavy:40:60"
@@ -36,7 +35,7 @@ Required:
   --endpoint         Admin API base
 
 Optional:
-  --admin-token      Bearer token for admin calls
+  Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for Admin V5 requests.
   --window-spec      CSV of <name:duration_min:concurrency:ops_per_minute:mix_name>
   --workload-sizes   Comma-separated object size set
   --soak-ratios      Comma-separated mix spec: label:read_pct:write_pct
@@ -70,7 +69,7 @@ parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --endpoint) ENDPOINT="$(arg_value "$1" "${2:-}")"; shift 2 ;;
-      --admin-token) ADMIN_TOKEN="$(arg_value "$1" "${2:-}")"; shift 2 ;;
+      --admin-token) echo "ERROR: Admin V5 requires SigV4 credentials" >&2; exit 1 ;;
       --window-spec) WINDOW_SPEC="$(arg_value "$1" "${2:-}")"; shift 2 ;;
       --workload-sizes) WORKLOAD_SIZES="$(arg_value "$1" "${2:-}")"; shift 2 ;;
       --soak-ratios) SOAK_RATIOS="$(arg_value "$1" "${2:-}")"; shift 2 ;;
@@ -155,23 +154,16 @@ resolve_mix() {
 run_checks() {
   local tag="$1"
   local job_id="$2"
-  local token_hdr=""
   if [[ -z "$job_id" ]]; then
     job_id="<JOB_ID_${tag}>"
-  fi
-  if [[ -n "$ADMIN_TOKEN" ]]; then
-    token_hdr="-H \"Authorization: Bearer \${ADMIN_TOKEN}\" "
   fi
   if [[ "$RUN_ADMIN_CHECKS" != true ]]; then
     return
   fi
   echo "# admin checks for ${tag}"
-  echo "curl -sS ${token_hdr}-X GET \"${ENDPOINT%/}/rustfs/admin/v3/ilm/transition/jobs/${job_id}\" | jq '.status, .report, .queue_snapshot, .failure_reason'"
-  echo "curl -sS ${token_hdr}-X GET \"${ENDPOINT%/}/rustfs/admin/v3/metrics?types=1&n=1\" | jq '.aggregated.scanner.lifecycle_transition'"
-  printf './scripts/manual_transition_journal_audit.sh --endpoint %s --job-id "%s"' "$ENDPOINT" "$job_id"
-  if [[ -n "$ADMIN_TOKEN" ]]; then
-    printf " --admin-token \"\${ADMIN_TOKEN}\""
-  fi
+  echo "curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user \"\$AWS_ACCESS_KEY_ID:\$AWS_SECRET_ACCESS_KEY\" -X GET \"${ENDPOINT%/}/rustfs/admin/v5/transitionJobs/${job_id}?view=DETAIL\" | jq '.status, .report, .queue_snapshot, .failure_reason'"
+  echo "curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user \"\$AWS_ACCESS_KEY_ID:\$AWS_SECRET_ACCESS_KEY\" -X GET \"${ENDPOINT%/}/rustfs/admin/media/v5/realtime?types=1&n=1\" | jq '.aggregated.scanner.lifecycle_transition'"
+  printf './scripts/manual_transition_journal_audit.sh --endpoint %s --job-id "%s" --mc-alias "$MC_ALIAS"' "$ENDPOINT" "$job_id"
   printf '\n'
 }
 

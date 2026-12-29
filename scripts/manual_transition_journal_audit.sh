@@ -19,6 +19,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/manual_transition_v5.sh"
+
 ENDPOINT=""
 JOB_ID=""
 ADMIN_TOKEN=""
@@ -49,15 +51,15 @@ Usage:
   scripts/manual_transition_journal_audit.sh --endpoint <admin-api> --job-id <job-uuid> [options]
 
 Required:
-  --endpoint         Admin endpoint base, e.g. https://127.0.0.1:9000
+  --endpoint         Admin endpoint base, e.g. https://127.0.0.1:9001
   --job-id           Manual transition job_id
 
 Optional:
-  --admin-token      Bearer token for /admin/v3 endpoints
+  Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for Admin V5 requests.
   --log-glob         Log glob, default /var/log/rustfs/*.log
-  --metric-types     /admin/v3/metrics type flags, default 1
-  --metric-samples   /admin/v3/metrics sample count, default 1
-  --metric-interval  /admin/v3/metrics interval query param
+  --metric-types     /admin/media/v5/realtime type flags, default 1
+  --metric-samples   /admin/media/v5/realtime sample count, default 1
+  --metric-interval  /admin/media/v5/realtime interval query param
   --bucket-filter    Optional bucket filter for logs
   --sys-bucket       Meta bucket for journal read (default .rustfs.sys)
   --mc-alias         Reuse existing mc alias (skip alias set)
@@ -71,7 +73,7 @@ Optional:
 Output:
   - Journal CSV/JSON samples for manual transition tasks and worker results
   - Reconcile report (task_count/result_count/missing/mismatch)
-  - /admin/v3 lifecycle_worker_state / admin_ilm_transition_state events
+  - Admin V5 lifecycle_worker_state / admin_ilm_transition_state events
   - lifecycle_tier_operation_failed logs
   - aggregated lifecycle transition metrics (admin endpoint sample)
 USAGE
@@ -220,17 +222,11 @@ setup_mc_alias() {
 }
 
 api_get() {
-  local path="$1"
-  local url="${ENDPOINT%/}${path}"
-  if [[ -n "$ADMIN_TOKEN" ]]; then
-    curl -sS -H "Authorization: Bearer ${ADMIN_TOKEN}" "$url"
-  else
-    curl -sS "$url"
-  fi
+  curl_admin GET "${ENDPOINT%/}$1"
 }
 
 build_admin_metrics_path() {
-  local path="/rustfs/admin/v3/metrics?types=${METRIC_TYPES}&n=${METRIC_SAMPLES}"
+  local path="/rustfs/admin/media/v5/realtime?types=${METRIC_TYPES}&n=${METRIC_SAMPLES}"
   if [[ -n "$METRIC_INTERVAL" ]]; then
     path="${path}&interval=${METRIC_INTERVAL}"
   fi
@@ -291,7 +287,7 @@ run_worker_logs() {
 
 run_admin_job() {
   echo "## manual transition job status"
-  api_get "/rustfs/admin/v3/ilm/transition/jobs/${JOB_ID}" \
+  api_get "/rustfs/admin/v5/transitionJobs/${JOB_ID}?view=DETAIL" \
     | jq '{status, mode, job_id, report: .report, queue_snapshot: .queue_snapshot, cancel_requested}'
 }
 
@@ -543,9 +539,9 @@ build_command_notes() {
   {
     echo "# Run snippets (to use manually)"
     echo
-    echo "curl -sS ${ENDPOINT}/rustfs/admin/v3/metrics?types=${METRIC_TYPES}&n=${METRIC_SAMPLES} | jq '.aggregated.scanner.lifecycle_transition'"
-    echo "scripts/manual_transition_journal_audit.sh --endpoint ${ENDPOINT} --job-id ${JOB_ID} --admin-token <token> --sys-bucket ${SYS_BUCKET}"
-    echo "scripts/manual_transition_journal_audit.sh --endpoint ${ENDPOINT} --job-id ${JOB_ID} --admin-token <token> --sys-bucket ${SYS_BUCKET} --out-dir ${OUT_DIR}"
+    printf 'curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" "%s" | jq ".aggregated.scanner.lifecycle_transition"\n' "${ENDPOINT%/}$(build_admin_metrics_path)"
+    echo "scripts/manual_transition_journal_audit.sh --endpoint ${ENDPOINT} --job-id ${JOB_ID} --sys-bucket ${SYS_BUCKET}"
+    echo "scripts/manual_transition_journal_audit.sh --endpoint ${ENDPOINT} --job-id ${JOB_ID} --sys-bucket ${SYS_BUCKET} --out-dir ${OUT_DIR}"
     if [[ "$DRY_RUN" == true ]]; then
       echo "# Add --mc-endpoint, --mc-access-key, --mc-secret-key when writing to .rustfs.sys."
     fi

@@ -20,7 +20,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 ENDPOINT=""
-ADMIN_TOKEN=""
 OUT_DIR=""
 PHASE_MATRIX="request-only:100:0:30,canary:90:10:120,mixed:50:50:240,full-rollout:0:100:360,rollback:100:0:30"
 CONCURRENCIES="8,16,32"
@@ -37,10 +36,10 @@ Usage:
   scripts/manual_transition_mixed_rollout_matrix.sh --endpoint <admin-api> [options]
 
 Required:
-  --endpoint         Admin API base, e.g. https://127.0.0.1:9000
+  --endpoint         Admin API base, e.g. https://127.0.0.1:9001
 
 Optional:
-  --admin-token      Bearer token for admin calls
+  Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for Admin V5 requests.
   --phase-matrix     Comma-separated phase spec: name:old_pct:new_pct:duration_min
   --concurrencies    Comma-separated concurrency list
   --object-counts    Comma-separated queue-size list (for plan rows)
@@ -54,8 +53,7 @@ Optional:
 
 Examples:
   scripts/manual_transition_mixed_rollout_matrix.sh \
-    --endpoint https://127.0.0.1:9000 \
-    --admin-token "$TOKEN" \
+    --endpoint https://127.0.0.1:9001 \
     --phase-matrix "request-only:100:0:30,canary:90:10:120,full:0:100:240"
 USAGE
 }
@@ -82,7 +80,7 @@ parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --endpoint) ENDPOINT="$(arg_value "$1" "${2:-}")"; shift 2 ;;
-      --admin-token) ADMIN_TOKEN="$(arg_value "$1" "${2:-}")"; shift 2 ;;
+      --admin-token) echo "ERROR: Admin V5 requires SigV4 credentials" >&2; exit 1 ;;
       --phase-matrix) PHASE_MATRIX="$(arg_value "$1" "${2:-}")"; shift 2 ;;
       --concurrencies) CONCURRENCIES="$(arg_value "$1" "${2:-}")"; shift 2 ;;
       --object-counts) OBJECT_COUNTS="$(arg_value "$1" "${2:-}")"; shift 2 ;;
@@ -171,26 +169,17 @@ admin_check_cmd() {
   if [[ "$RUN_ADMIN_CHECKS" != true ]]; then
     return
   fi
-  metric_path="/rustfs/admin/v3/metrics?types=${metric_types}&n=${metric_samples}"
-  job_url="${ENDPOINT%/}/rustfs/admin/v3/ilm/transition/jobs/${job_id_ref}"
+  metric_path="/rustfs/admin/media/v5/realtime?types=${metric_types}&n=${metric_samples}"
+  job_url="${ENDPOINT%/}/rustfs/admin/v5/transitionJobs/${job_id_ref}?view=DETAIL"
   metric_url="${ENDPOINT%/}${metric_path}"
 
   {
     printf '# check-%s\n' "$phase"
-    printf 'curl -sS'
-    if [[ -n "$ADMIN_TOKEN" ]]; then
-      printf " -H \"Authorization: Bearer \${ADMIN_TOKEN}\""
-    fi
+    printf 'curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY"'
     printf ' -X GET "%s" | jq '\''%s'\''\n' "$job_url" "$job_filter"
-    printf 'curl -sS'
-    if [[ -n "$ADMIN_TOKEN" ]]; then
-      printf " -H \"Authorization: Bearer \${ADMIN_TOKEN}\""
-    fi
+    printf 'curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY"'
     printf ' -X GET "%s" | jq '\''%s'\''\n' "$metric_url" "$metric_filter"
-    printf './scripts/manual_transition_journal_audit.sh --endpoint %s --job-id "%s"' "$ENDPOINT" "$job_id_ref"
-    if [[ -n "$ADMIN_TOKEN" ]]; then
-      printf " --admin-token \"\${ADMIN_TOKEN}\""
-    fi
+    printf './scripts/manual_transition_journal_audit.sh --endpoint %s --job-id "%s" --mc-alias "$MC_ALIAS"' "$ENDPOINT" "$job_id_ref"
     printf ' --sys-bucket .rustfs.sys\n'
   }
 }
@@ -248,10 +237,7 @@ run_rows() {
         {
           echo "# phase: ${phase_name}  concurrency: ${conc}  object_count: ${count}"
           echo "# old:new = ${old_ratio}:${new_ratio}, duration=${duration_min}min"
-          printf './scripts/manual_transition_journal_audit.sh --endpoint %s --job-id "%s"' "$ENDPOINT" "$job_id_ref"
-          if [[ -n "$ADMIN_TOKEN" ]]; then
-            printf " --admin-token \"\${ADMIN_TOKEN}\""
-          fi
+          printf './scripts/manual_transition_journal_audit.sh --endpoint %s --job-id "%s" --mc-alias "$MC_ALIAS"' "$ENDPOINT" "$job_id_ref"
           printf '\n'
           admin_check_cmd "$phase_name" "$job_id_ref" 1 1
           echo ""

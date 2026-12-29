@@ -17,6 +17,8 @@
 
 set -euo pipefail
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/manual_transition_v5.sh"
+
 ENDPOINT=""
 JOB_ID=""
 ADMIN_TOKEN=""
@@ -33,11 +35,11 @@ Usage:
   scripts/manual_transition_debug.sh --endpoint <admin-api-base> --job-id <job-id> [options]
 
 Required:
-  --endpoint          Admin endpoint base, e.g. http://127.0.0.1:9000
+  --endpoint          Admin endpoint base, e.g. http://127.0.0.1:9001
   --job-id            Manual transition job_id (UUID)
 
 Optional:
-  --admin-token       Bearer token for /admin/v3 endpoints
+  Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for Admin V5 requests.
   --log-glob          Log glob to scan, defaults to /var/log/rustfs/*.log
   --metric-types      Metrics types bitmask, defaults to 1 (SCANNER)
   --metric-samples    Metrics samples, defaults to 1
@@ -62,15 +64,7 @@ require_cmd() {
 }
 
 api_get() {
-  local path="$1"
-  local url="${ENDPOINT%/}${path}"
-
-  if [[ -n "$ADMIN_TOKEN" ]]; then
-    curl -sS -H "Authorization: Bearer ${ADMIN_TOKEN}" "$url"
-    return
-  fi
-
-  curl -sS "$url"
+  curl_admin GET "${ENDPOINT%/}$1"
 }
 
 parse_args() {
@@ -140,7 +134,7 @@ validate() {
 }
 
 build_admin_metrics_path() {
-  local path="/rustfs/admin/v3/metrics?types=${METRIC_TYPES}&n=${METRIC_SAMPLES}"
+  local path="/rustfs/admin/media/v5/realtime?types=${METRIC_TYPES}&n=${METRIC_SAMPLES}"
   if [[ -n "$METRIC_INTERVAL" ]]; then
     path="${path}&interval=${METRIC_INTERVAL}"
   fi
@@ -199,7 +193,7 @@ run_worker_logs() {
 
 run_admin_job() {
   echo "## manual transition job status"
-  api_get "/rustfs/admin/v3/ilm/transition/jobs/${JOB_ID}" \
+  api_get "/rustfs/admin/v5/transitionJobs/${JOB_ID}?view=DETAIL" \
     | jq '{status, mode, job_id, failure_reason, report: .report, queue_snapshot: .queue_snapshot}'
 }
 

@@ -46,10 +46,10 @@ Usage:
   scripts/manual_transition_nightly_stress_runbook.sh --endpoint <admin-api> [options]
 
 Required:
-  --endpoint            Admin API base, e.g. https://127.0.0.1:9000
+  --endpoint            Admin API base, e.g. https://127.0.0.1:9001
 
 Optional:
-  --admin-token         Bearer token for admin endpoints
+  Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for Admin V5 requests.
   --access-key          Access key for SigV4-signed admin calls
   --secret-key          Secret key for SigV4-signed admin calls
   --aws-sigv4-scope     curl --aws-sigv4 scope, default aws:amz:us-east-1:s3
@@ -167,7 +167,6 @@ main_matrix() {
   args+=(--window-spec "$WINDOW_SPEC")
   args+=(--soak-ratios "$SOAK_RATIOS")
   args+=(--workload-sizes "$WORKLOAD_SIZES")
-  [[ -n "$ADMIN_TOKEN" ]] && args+=(--admin-token "$ADMIN_TOKEN")
   [[ "$RUN_ADMIN_CHECKS" == true ]] || args+=(--no-admin-checks)
   [[ -n "$OUT_DIR" ]] && args+=(--out-dir "$OUT_DIR")
   [[ "$DRY_RUN" == true ]] && args+=(--dry-run)
@@ -187,7 +186,11 @@ command_template() {
 
 ## Runtime baseline
 
-- endpoint: __ENDPOINT__
+- Point __ENDPOINT__ at the management listener. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY before running the plan.
+- Keep the output directory to resume a request or follow its job. Use a fresh directory for a distinct run.
+- Each V5 job runs for at most one hour inside the observation window.
+- Allow GetCluster to bind the request to its deployment. Lost replies require the original IAM or root identity and GetAccount. For delegated identities, reconcile the original job before proceeding.
+- Set MC_ALIAS to the S3 alias to collect optional journal evidence.
 - bucket: __JOB_BUCKET__
 - prefix template: __JOB_PREFIX__
 - tier: __TIER__
@@ -240,13 +243,13 @@ RUNBOOK
   perl -0pi -e "s#__QUEUE_MISMATCH_RATIO_THRESHOLD__#${QUEUE_MISMATCH_RATIO_THRESHOLD//#/#}#g" "$RUNBOOK_FILE"
   perl -0pi -e "s#__UNKNOWN_FAILURE_COUNT_THRESHOLD__#${UNKNOWN_FAILURE_COUNT_THRESHOLD//#/#}#g" "$RUNBOOK_FILE"
 
+  cp "$SCRIPT_DIR/manual_transition_v5.sh" "$OUT_DIR/"
   cat >"$COMMAND_FILE" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
 SOAK_MATRIX_CSV='__SOAK_MATRIX_CSV__'
 ENDPOINT='__ENDPOINT__'
-ADMIN_TOKEN='__ADMIN_TOKEN__'
 ACCESS_KEY='__ACCESS_KEY__'
 SECRET_KEY='__SECRET_KEY__'
 AWS_SIGV4_SCOPE='__AWS_SIGV4_SCOPE__'
@@ -272,23 +275,10 @@ require_cmd() {
   fi
 }
 
-url_encode() {
-  local value="$1"
-  jq -rn --arg v "$value" '$v|@uri'
-}
-
-curl_admin() {
-  local method="$1"
-  local url="$2"
-  shift 2
-  local args=(-sS -X "$method")
-  if [[ -n "$ADMIN_TOKEN" ]]; then
-    args+=(-H "Authorization: Bearer ${ADMIN_TOKEN}")
-  elif [[ -n "$ACCESS_KEY" ]]; then
-    args+=(--aws-sigv4 "$AWS_SIGV4_SCOPE" --user "${ACCESS_KEY}:${SECRET_KEY}")
-  fi
-  curl "${args[@]}" "$url" "$@"
-}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/manual_transition_v5.sh"
+export AWS_SIGV4_SCOPE
+export AWS_ACCESS_KEY_ID="${ACCESS_KEY:-${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID}}"
+export AWS_SECRET_ACCESS_KEY="${SECRET_KEY:-${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY}}"
 
 snapshot_failure() {
   local run_tag="$1"
@@ -309,9 +299,9 @@ snapshot_failure() {
   } >"${snapshot_dir}/snapshot.meta"
 
   if [[ -n "$job_id" && "$job_id" != "NA" ]]; then
-    curl_admin GET "${ENDPOINT%/}/rustfs/admin/v3/ilm/transition/jobs/${job_id}" \
+    curl_admin GET "${ENDPOINT%/}/rustfs/admin/v5/transitionJobs/${job_id}?view=DETAIL" \
       >"${snapshot_dir}/job_status.json"
-    ./scripts/manual_transition_journal_audit.sh --endpoint "$ENDPOINT" --job-id "$job_id" ${ADMIN_TOKEN:+--admin-token "$ADMIN_TOKEN"} --out-dir "$snapshot_dir" || true
+    audit_transition_job "$job_id" "$snapshot_dir" || echo "Journal audit failed" >&2
   fi
 
   cp "$SOAK_MATRIX_CSV" "${snapshot_dir}/source_matrix.csv"
@@ -328,11 +318,9 @@ run_entry() {
   local size="$8"
   local expected_ops="$9"
   local budget_status="${10}"
+  local run_id="${11}"
 
   local prefix
-  local query
-  local url
-  local response
   local job_id
   local status
   local status_json
@@ -345,31 +333,14 @@ run_entry() {
   fi
 
   prefix="${JOB_PREFIX}/${tag}/${size}/${read_pct}r${write_pct}w"
-  result_tag="${tag}-${size}-${read_pct}r${write_pct}w"
-  query="bucket=$(url_encode "$JOB_BUCKET")"
-  query="${query}&prefix=$(url_encode "$prefix")"
-  query="${query}&maxObjects=100000"
-  query="${query}&maxDurationSeconds=$((duration_min * 60))"
-  query="${query}&mode=async&dryRun=false"
-  if [[ -n "$TIER" ]]; then
-    query="${query}&tier=$(url_encode "$TIER")"
-  fi
-
-  url="${ENDPOINT%/}/rustfs/admin/v3/ilm/transition/run?${query}"
-
+  result_tag="${tag}-${size}-${read_pct}r${write_pct}w-${concurrency}c-${ops_per_min}rpm-${run_id}"
   echo "==> run=${tag} size=${size} mix=${mix_name} read_pct=${read_pct} write_pct=${write_pct} duration_min=${duration_min}"
-  if ! response="$(curl_admin POST "$url")"; then
-    snapshot_failure "$tag" "curl_post_failed" "NA"
-    return 1
-  fi
-  printf '%s' "$response" >"${RESULT_DIR}/${result_tag}-run.json"
-  job_id="$(printf '%s' "$response" | jq -r '.job_id // empty')"
-  if [[ -z "$job_id" || "$job_id" == "null" ]]; then
-    snapshot_failure "$tag" "missing_job_id" "NA"
+  if ! job_id="$(transition_job "${RESULT_DIR}/${result_tag}-run.json" "$prefix" 100000 "$((duration_min * 60))")"; then
+    snapshot_failure "$tag" "create_or_resume_failed" "NA"
     return 1
   fi
 
-  if ! status_json="$(curl_admin GET "${ENDPOINT%/}/rustfs/admin/v3/ilm/transition/jobs/${job_id}")"; then
+  if ! status_json="$(curl_admin GET "${ENDPOINT%/}/rustfs/admin/v5/transitionJobs/${job_id}?view=DETAIL")"; then
     snapshot_failure "$tag" "job_status_fetch_failed" "$job_id"
     return 1
   fi
@@ -451,17 +422,9 @@ is_terminal_status() {
 main() {
   require_cmd bash
   require_cmd curl
+  require_cmd python3
   require_cmd jq
   require_cmd awk
-
-  if [[ -n "$ADMIN_TOKEN" && ( -n "$ACCESS_KEY" || -n "$SECRET_KEY" ) ]]; then
-    echo "ERROR: bearer token cannot be combined with SigV4 credentials" >&2
-    exit 1
-  fi
-  if [[ -n "$ACCESS_KEY" && -z "$SECRET_KEY" || -z "$ACCESS_KEY" && -n "$SECRET_KEY" ]]; then
-    echo "ERROR: ACCESS_KEY and SECRET_KEY must be provided together" >&2
-    exit 1
-  fi
 
   if [[ ! -f "$SOAK_MATRIX_CSV" ]]; then
     echo "ERROR: expected matrix file missing: $SOAK_MATRIX_CSV" >&2
@@ -474,7 +437,7 @@ main() {
     if [[ -z "$window" || "$window" == "window" ]]; then
       continue
     fi
-    if ! run_entry "${window}" "${duration_min}" "${concurrency}" "${ops_per_min}" "${mix_name}" "${read_pct}" "${write_pct}" "${size}" "${expected_ops}" "${budget_status}"; then
+    if ! run_entry "${window}" "${duration_min}" "${concurrency}" "${ops_per_min}" "${mix_name}" "${read_pct}" "${write_pct}" "${size}" "${expected_ops}" "${budget_status}" "${run_id}"; then
       failures=$((failures + 1))
     fi
   done < <(tail -n +2 "$SOAK_MATRIX_CSV")
@@ -489,7 +452,6 @@ EOF
 
   perl -0pi -e "s#__SOAK_MATRIX_CSV__#${matrix_csv//#/#}#g" "$COMMAND_FILE"
   perl -0pi -e "s#__ENDPOINT__#${ENDPOINT//#/#}#g" "$COMMAND_FILE"
-  perl -0pi -e "s#__ADMIN_TOKEN__#${ADMIN_TOKEN//#/#}#g" "$COMMAND_FILE"
   perl -0pi -e "s#__ACCESS_KEY__#${ACCESS_KEY//#/#}#g" "$COMMAND_FILE"
   perl -0pi -e "s#__SECRET_KEY__#${SECRET_KEY//#/#}#g" "$COMMAND_FILE"
   perl -0pi -e "s#__AWS_SIGV4_SCOPE__#${AWS_SIGV4_SCOPE//#/#}#g" "$COMMAND_FILE"
@@ -516,6 +478,10 @@ main() {
   require_cmd jq
   if [[ -n "$ADMIN_TOKEN" && ( -n "$ACCESS_KEY" || -n "$SECRET_KEY" ) ]]; then
     echo "ERROR: --admin-token cannot be combined with --access-key/--secret-key" >&2
+    exit 1
+  fi
+  if [[ -n "$ADMIN_TOKEN" ]]; then
+    echo "ERROR: Admin V5 requires SigV4 credentials" >&2
     exit 1
   fi
   if [[ -n "$ACCESS_KEY" && -z "$SECRET_KEY" || -z "$ACCESS_KEY" && -n "$SECRET_KEY" ]]; then
