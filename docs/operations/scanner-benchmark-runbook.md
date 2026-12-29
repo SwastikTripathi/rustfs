@@ -16,18 +16,18 @@ Run the workload only in a disposable test environment. The commands below can c
 
 ```bash
 mkdir -p artifacts
-mc admin config get ALIAS scanner > artifacts/scanner-config.before.txt
-mc admin config get ALIAS heal > artifacts/heal-config.before.txt
+rc admin config get --api-version v5 ALIAS scanner > artifacts/scanner-config.before.txt
+rc admin config get --api-version v5 ALIAS heal > artifacts/heal-config.before.txt
 ```
 
-The `scanner` and `heal` subsystems are served by `GetConfigKVHandler` (`rustfs/src/admin/handlers/config_admin.rs`, route `/v3/get-config-kv`); this was confirmed by code inspection, not by running `mc` against a live deployment. Replace `ALIAS`, endpoint, and credentials with values for the test deployment. Do not paste production credentials into saved artifacts.
+Use a current `rc` alias with an explicit management address. The configuration snapshots show persisted values. Record environment overrides separately, keeping credentials out of artifacts. Use the management origin for the harness and each metrics observer. Workload traffic still uses S3.
 
 ## Required Tools
 
 | Tool | Purpose |
 |---|---|
-| `mc` or a compatible admin client | Config snapshots and changes. |
-| `awscurl` or another SigV4-capable HTTP client | `/v3/scanner/status` and admin metrics. |
+| `rc` with Admin V5 support | Config snapshots and changes. |
+| `awscurl` with `--fail-with-body` | `/v5/scanner?view=DETAIL` and admin metrics. |
 | `jq` | Status extraction. |
 | `pidstat`, `mpstat`, `iostat`, `top`, or equivalent | Host telemetry. |
 | `warp`, `s3bench`, or `scripts/run_object_batch_bench.sh` | Workload generation. |
@@ -563,7 +563,7 @@ export RUSTFS_SECRET_KEY="<admin-secret-key>"
 
 scripts/run_scanner_validation_harness.sh \
   --alias ALIAS \
-  --endpoint http://127.0.0.1:9000 \
+  --endpoint http://127.0.0.1:9001 \
   --deployment single-disk \
   --workload-label small-object-idle \
   --samples 30 \
@@ -571,15 +571,15 @@ scripts/run_scanner_validation_harness.sh \
   --out-dir artifacts/scanner-validation
 ```
 
-For per-node distributed evidence pass `--metrics-endpoints` (comma-separated). Each sample then stores `/v3/scanner/status`, one `/v3/background-heal/status` response per listed endpoint, and one by-host admin metrics response per listed endpoint; without it, background-heal status is captured only from `--endpoint`:
+For per-node distributed evidence pass `--metrics-endpoints` (comma-separated). Each sample then stores `/v5/scanner?view=DETAIL`, one `/v5/healSummary?view=DETAIL` response per listed endpoint, and one by-host admin metrics response per listed endpoint; without it, background-heal status is captured only from `--endpoint`:
 
 ```bash
 scripts/run_scanner_validation_harness.sh \
   --alias ALIAS \
-  --endpoint http://node-a:9000 \
+  --endpoint http://node-a:9001 \
   --deployment distributed \
   --workload-label lifecycle-replication-heal-backlog \
-  --metrics-endpoints http://node-a:9000,http://node-b:9000,http://node-c:9000,http://node-d:9000 \
+  --metrics-endpoints http://node-a:9001,http://node-b:9001,http://node-c:9001,http://node-d:9001 \
   --samples 30 \
   --interval-secs 60 \
   --out-dir artifacts/scanner-validation-distributed
@@ -596,7 +596,7 @@ Use the harness around a post-start bucket creation workload to cover the timing
 1. Start RustFS from an empty data path.
 2. Start the harness before creating buckets.
 3. Create a bucket, upload objects, and keep the harness running until at least one usage save is observed.
-4. Compare `scanner-summary.csv` with `/rustfs/admin/v3/realtime?types=1&n=1` bucket metrics.
+4. Compare `scanner-summary.csv` with `/rustfs/admin/media/v5/realtime?types=1&n=1` bucket metrics.
 
 Expected evidence: dirty usage is marked, `life_time_scan_cycle` or `life_time_scan_bucket_drive` advances, `life_time_scan_object` advances for object workloads, and `life_time_save_usage` plus `usage_last_save_result=success` appear before non-zero bucket usage metrics are accepted as fresh.
 
@@ -605,13 +605,12 @@ Expected evidence: dirty usage is marked, `life_time_scan_cycle` or `life_time_s
 Single snapshot:
 
 ```bash
-awscurl \
+AWS_ACCESS_KEY_ID="$RUSTFS_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$RUSTFS_SECRET_KEY" \
+awscurl --fail-with-body \
   --service s3 \
   --region us-east-1 \
-  --access_key "$RUSTFS_ACCESS_KEY" \
-  --secret_key "$RUSTFS_SECRET_KEY" \
   --request GET \
-  'http://127.0.0.1:9000/rustfs/admin/v3/scanner/status' \
+  'http://127.0.0.1:9001/rustfs/admin/v5/scanner?view=DETAIL' \
   | jq . > "artifacts/scanner-status.$(date -u +%Y%m%dT%H%M%SZ).json"
 ```
 
@@ -621,13 +620,12 @@ Time series (stop after the planned observation window):
 mkdir -p artifacts/status
 while sleep 60; do
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
-  awscurl \
+  AWS_ACCESS_KEY_ID="$RUSTFS_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$RUSTFS_SECRET_KEY" \
+  awscurl --fail-with-body \
     --service s3 \
     --region us-east-1 \
-    --access_key "$RUSTFS_ACCESS_KEY" \
-    --secret_key "$RUSTFS_SECRET_KEY" \
     --request GET \
-    'http://127.0.0.1:9000/rustfs/admin/v3/scanner/status' \
+    'http://127.0.0.1:9001/rustfs/admin/v5/scanner?view=DETAIL' \
     | jq . > "artifacts/status/scanner-status.${ts}.json"
 done
 ```
@@ -647,12 +645,12 @@ mpstat 60 > artifacts/mpstat.txt
 Persistent scanner config values use seconds for time fields; use numeric strings, not duration suffixes. The canonical persistent bitrot cadence belongs to the `heal` subsystem.
 
 ```bash
-mc admin config set ALIAS scanner delay="30" max_wait="15"
-mc admin config set ALIAS scanner cycle="3600"
-mc admin config set ALIAS scanner cycle_max_duration="1800"
-mc admin config set ALIAS scanner cycle_max_objects="1000000"
-mc admin config set ALIAS scanner cycle_max_directories="100000"
-mc admin config set ALIAS heal bitrot_cycle="2592000"
+rc admin config set --api-version v5 ALIAS scanner delay="30" max_wait="15"
+rc admin config set --api-version v5 ALIAS scanner cycle="3600"
+rc admin config set --api-version v5 ALIAS scanner cycle_max_duration="1800"
+rc admin config set --api-version v5 ALIAS scanner cycle_max_objects="1000000"
+rc admin config set --api-version v5 ALIAS scanner cycle_max_directories="100000"
+rc admin config set --api-version v5 ALIAS heal bitrot_cycle="2592000"
 ```
 
 Environment variables take precedence over persisted config and should be recorded separately:
@@ -703,11 +701,11 @@ Field semantics are defined in [Scanner Runtime Controls](scanner-runtime-contro
 
 Do not use a single CPU spike as the conclusion; compare average and p95 CPU over the same observation window.
 
-For heal or bitrot pressure investigations, also capture `/v3/background-heal/status` from every distributed endpoint and compare `healOperations.queueLength`, `activeTasks`, `queuedBySource`, `activeBySource`, `queuedByPriority`, and `activeByPriority` (see [Reading Heal Operations](scanner-runtime-controls.md#reading-heal-operations)).
+For heal or bitrot pressure investigations, also capture `/v5/healSummary?view=DETAIL` from every distributed endpoint and compare `healOperations.queueLength`, `activeTasks`, `queuedBySource`, `activeBySource`, `queuedByPriority`, and `activeByPriority` (see [Reading Heal Operations](scanner-runtime-controls.md#reading-heal-operations)).
 
 ### `scanner-summary.csv` columns
 
-In distributed runs the heal columns are aggregated from the background-heal snapshots captured across `--metrics-endpoints`.
+Each observer returns cluster-wide heal counts. The summary uses the first observer once. Compare the other snapshots for consistency. A partial snapshot fails the sample.
 
 | Column | Meaning |
 |---|---|

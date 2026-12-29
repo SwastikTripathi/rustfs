@@ -432,6 +432,21 @@ class RequestsAndOracles(unittest.TestCase):
         self.assertEqual({len(p) for p in original + distinct}, {len(repro.ORIGINAL_PAYLOAD)})
         self.assertNotEqual(repro.payload_for("distinct", 0, True), distinct[0])
 
+    def test_lock_sampling_pages_only_on_the_management_listener(self):
+        commands = FakeCurl(b'{"locks": [], "nextPageToken": "opaque+value="}')
+        with tempfile.TemporaryDirectory() as root:
+            value = experiment(Path(root) / "case", commands)
+            value.nodes[2]["admin_port"] = 29002
+            result = value.lock_snapshot(2, "diagnostic")
+            self.assertTrue(result["truncated"])
+            self.assertEqual(len(commands.configs), 2)
+            for config in commands.configs:
+                self.assertIn("https://storage02:29002/rustfs/admin/v5/locks?pageSize=500", config)
+                self.assertIn('aws-sigv4 = "aws:amz:us-east-1:s3"', config)
+                self.assertNotIn("storage02:19002", config)
+            self.assertIn("&pageToken=opaque%2Bvalue%3D", commands.configs[1])
+            self.assertNotIn("pageToken", result["path"])
+
     def test_request_uses_private_sigv4_configuration_and_preserves_binary_body(self):
         body = b"\xffbinary\x00payload"
         commands = FakeCurl(body)

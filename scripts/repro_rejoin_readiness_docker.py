@@ -51,6 +51,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 
 PROJECT_RE = re.compile(r"rustfs-rejoin-repro-[0-9a-f]{16}\Z")
@@ -60,6 +61,7 @@ SHA_RE = re.compile(r"[0-9a-f]{64}\Z")
 LABEL_PREFIX = "io.rustfs.repro."
 OWNER = "rejoin-readiness-v1"
 PORT = 19000
+ADMIN_PORT = 19001
 ORIGINAL_PAYLOAD = b"same payload for reference and each degraded overwrite\n"
 GATE_PATHS = {
     "cluster": ("/minio/health/cluster",),
@@ -544,7 +546,7 @@ class Experiment:
         self.commands.docker("container", "rm", init_id)
         environment = {
             "RUSTFS_VOLUMES": " ".join(f"https://storage{n:02}:{PORT}/data" for n in range(1, 6)),
-            "RUSTFS_ADDRESS": f"0.0.0.0:{PORT}", "RUSTFS_CONSOLE_ADDRESS": "0.0.0.0:19001", "RUSTFS_CONSOLE_ENABLE": "true",
+            "RUSTFS_ADDRESS": f"0.0.0.0:{PORT}", "RUSTFS_CONSOLE_ADDRESS": f"0.0.0.0:{ADMIN_PORT}", "RUSTFS_CONSOLE_ENABLE": "true",
             "RUSTFS_TLS_ENABLED": "true", "RUSTFS_TLS_PATH": "/config/tls", "RUSTFS_EXTRA_CA_CERT": "/config/tls/ca.crt",
             "RUSTFS_STORAGE_CLASS_STANDARD": "EC:2", "RUSTFS_STORAGE_CLASS_RRS": "EC:2", "RUSTFS_ERASURE_SET_DRIVE_COUNT": "5",
             "RUSTFS_ACCESS_KEY_FILE": "/config/secrets/access-key", "RUSTFS_SECRET_KEY_FILE": "/config/secrets/secret-key",
@@ -572,7 +574,8 @@ class Experiment:
                 "--read-only", "--cpus", "1", "--memory", "1g", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                 "--log-driver", "json-file", "--log-opt", "max-size=20m", "--log-opt", "max-file=5",
                 "--tmpfs", "/tmp:mode=1777,size=64m", "--tmpfs", "/logs:uid=10001,gid=10001,mode=0700,size=32m",
-                "--publish", f"127.0.0.1::{PORT}", "--mount", f"type=volume,src={self.project}-data{n:02},dst=/data,volume-nocopy",
+                "--publish", f"127.0.0.1::{PORT}", "--publish", f"127.0.0.1::{ADMIN_PORT}",
+                "--mount", f"type=volume,src={self.project}-data{n:02},dst=/data,volume-nocopy",
                 "--mount", f"type=volume,src={self.project}-config{n:02},dst=/config,readonly,volume-nocopy"]
             args += [item for key, value in environment.items() for item in ("--env", f"{key}={value}")]
             args += ["--entrypoint", "/bin/sh", self.identity["id"], "-c", NODE_ENTRYPOINT]
@@ -590,12 +593,14 @@ class Experiment:
             info = self.commands.inspect("container", node["id"])
             assert info is not None
             verify_ownership(info, "container", node["name"], "node", self.project, self.source)
-            bindings = (info.get("NetworkSettings", {}).get("Ports", {}).get(f"{PORT}/tcp") or [])
             node["running"] = info["State"]["Running"]
             if node["running"]:
-                if len(bindings) != 1 or bindings[0].get("HostIp") != "127.0.0.1":
-                    raise ReproError("S3 must be published on one loopback-only ephemeral port")
-                node["port"] = int(bindings[0]["HostPort"])
+                ports = info.get("NetworkSettings", {}).get("Ports", {})
+                for label, port in (("port", PORT), ("admin_port", ADMIN_PORT)):
+                    bindings = ports.get(f"{port}/tcp") or []
+                    if len(bindings) != 1 or bindings[0].get("HostIp") != "127.0.0.1":
+                        raise ReproError(f"{label} must be published on one loopback-only ephemeral port")
+                    node[label] = int(bindings[0]["HostPort"])
             node["generation"] = {"container_id": info["Id"], "started_at": info["State"]["StartedAt"],
                                   "restart_count": info.get("RestartCount")}
             limits = info["HostConfig"]
@@ -610,7 +615,8 @@ class Experiment:
             self.request_number += 1
             request_id = self.request_number
         prefix = f"request-{request_id:05}"
-        port = self.nodes[node]["port"]
+        management = path.startswith("/rustfs/admin/v5/")
+        port = self.nodes[node]["admin_port" if management else "port"]
         url = f"https://storage{node:02}:{port}{path}"
         resolution = f"storage{node:02}:{port}:127.0.0.1"
         body_file, header_file = self.out / f"{prefix}.body", self.out / f"{prefix}.headers"
@@ -637,7 +643,8 @@ class Experiment:
         headers = self.commands.redact(headers)
         body_file.write_bytes(body)
         header_file.write_text(headers)
-        record = {"id": request_id, "phase": phase, "node": node, "method": method, "path": path,
+        record = {"id": request_id, "phase": phase, "node": node, "method": method,
+            "path": path.partition("?")[0] if management else path,
             "http": status, "curl_exit": result.returncode, "started_at": wall, "duration_seconds": time.monotonic() - began,
             "body": body_file.name, "headers": header_file.name, "body_sha256": sha256(body),
             "generation": self.nodes[node]["generation"], "cause": response_cause(status, headers, body)}
@@ -645,6 +652,32 @@ class Experiment:
             record["transport_error"] = self.commands.redact(result.stderr.decode(errors="replace"))[-1000:]
         self.event(record)
         return record
+
+    def lock_snapshot(self, node: int, phase: str) -> dict[str, Any]:
+        # Preserve the 1,000-row diagnostic ceiling across 500-row V5 pages.
+        path = "/rustfs/admin/v5/locks?pageSize=500"
+        deadline = time.monotonic() + 10
+        for page in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ReproError("lock snapshot deadline expired")
+            record = self.request(node, "GET", path, phase=phase, timeout=remaining)
+            if record["http"] != 200:
+                return record
+            try:
+                data = json.loads((self.out / record["body"]).read_bytes())
+            except (ValueError, OSError) as error:
+                raise ReproError("invalid lock snapshot") from error
+            if not isinstance(data, dict) or not isinstance(data.get("locks"), list):
+                raise ReproError("invalid lock snapshot")
+            token = data.pop("nextPageToken", None)
+            if token is None:
+                return record
+            if not isinstance(token, str) or not token:
+                raise ReproError("invalid lock page token")
+            if page == 0:
+                path += "&pageToken=" + quote(token, safe="")
+        return {**record, "truncated": True}
 
     def wait_gate(self, phase: str, *, gate: str | None = None) -> dict[str, Any]:
         selected_gate = self.args.gate if gate is None else gate
@@ -733,14 +766,14 @@ class Experiment:
                     "namespace_lock_timeout", "namespace_lock_unavailable"):
                 for sample in range(self.args.lock_samples):
                     with ThreadPoolExecutor(max_workers=5) as executor:
-                        futures = [executor.submit(self.request, node, "GET", "/rustfs/admin/v3/top/locks?count=1000",
-                            phase=f"pre-recovery-locks-{sample + 1}", timeout=10)
+                        futures = [executor.submit(self.lock_snapshot, node, f"pre-recovery-locks-{sample + 1}")
                             for node in self.nodes if self.nodes[node]["running"]]
                         for future in futures:
                             try:
                                 record = future.result()
                                 status = record["http"]
                                 self.event({"lock_snapshot_request_id": record["id"], "sample": sample + 1,
+                                    "truncated": record.get("truncated", False),
                                     "api_result": "unsupported_or_not_registered" if status in (404, 405, 501)
                                     else "available" if status == 200 else "request_failed", "http": status})
                             except ReproError as error:

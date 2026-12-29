@@ -38,6 +38,7 @@ class AcceptanceTest(unittest.TestCase):
         data.mkdir()
         run_id = str(uuid.uuid4())
         self.plan = {"run_id": run_id, "created_at": acceptance.utc(), "endpoint": "http://127.0.0.1:19000",
+                     "admin_endpoint": "http://127.0.0.1:19001",
                      "source_sha": "a" * 40, "binary_sha256": "b" * 64, "layout": "wide", "objects": 7,
                      "object_bytes": 51200, "root_prefixes": 3, "memory_bytes": 4 * acceptance.GIB,
                      "data_root": str(data), "data_volume": None, "bucket": "scanner-memory-" + uuid.UUID(run_id).hex}
@@ -119,7 +120,9 @@ class AcceptanceTest(unittest.TestCase):
                      "State": {"Running": True, "OOMKilled": False, "StartedAt": "2026-01-01T00:00:00Z"},
                      "HostConfig": {"Memory": self.plan["memory_bytes"]}, "RestartCount": 0,
                      "Mounts": [{"Type": "bind", "Source": self.plan["data_root"], "Destination": "/data", "RW": True}],
-                     "NetworkSettings": {"Ports": {"9000/tcp": [{"HostPort": "19000", "HostIp": "127.0.0.1"}]}}}
+                     "NetworkSettings": {"Ports": {
+                         "9000/tcp": [{"HostPort": "19000", "HostIp": "127.0.0.1"}],
+                         "9001/tcp": [{"HostPort": "19001", "HostIp": "127.0.0.1"}]}}}
         files = {"stat": "1 (rustfs) " + " ".join(["S"] + ["0"] * 18 + ["1234"]),
                  "status": "VmRSS: 20 kB\nRssAnon: 12 kB", "smaps_rollup": "Anonymous: 12 kB",
                  "cgroup": "0::/", "environ": "RUSTFS_VOLUMES=/data\0RUSTFS_SCANNER_ENABLED=false\0RUSTFS_SECRET_KEY=private-test-value\0",
@@ -162,9 +165,38 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(sample["configuration"], {"RUSTFS_SCANNER_ENABLED": "false"})
         self.assertNotIn("private-test-value", json.dumps(sample))
         self.assertNotIn("SECRET", json.dumps(sample))
-        container["NetworkSettings"]["Ports"] = {}
+        admin = container["NetworkSettings"]["Ports"].pop("9001/tcp")
         with patch.object(acceptance, "command", side_effect=command), self.assertRaises(acceptance.AcceptanceError):
             runtime.sample()
+        container["NetworkSettings"]["Ports"] = {"9001/tcp": admin}
+        with patch.object(acceptance, "command", side_effect=command), self.assertRaises(acceptance.AcceptanceError):
+            runtime.sample()
+
+    def test_usage_requires_exact_bucket_and_convergence_in_one_snapshot(self):
+        api = acceptance.S3.__new__(acceptance.S3)
+        api.plan = self.plan
+        expected = {"scanner_expected_objects": 2, "scanner_expected_bytes": 99}
+        measurement = {"objects_count": 2, "size": 99}
+        snapshot = {"buckets_usage": {self.plan["bucket"]: measurement}, "usage_snapshot_converged": True}
+        api.admin = Mock(return_value=snapshot)
+        self.assertEqual(api.usage(expected), {"objects": 2, "size": 99, "converged": True, "matches_inventory": True})
+        api.admin.assert_called_once_with("/rustfs/admin/v5/dataUsage?view=DETAIL")
+        del snapshot["usage_snapshot_converged"]
+        self.assertIsNone(api.usage(expected)["converged"])
+        measurement["objects_count"] = 1
+        self.assertFalse(api.usage(expected)["matches_inventory"])
+        snapshot["buckets_usage"] = {"other": measurement}
+        with self.assertRaises(acceptance.AcceptanceError):
+            api.usage(expected)
+
+    def test_admin_listener_is_distinct_and_bound_to_the_plan(self):
+        for origin in (self.plan["endpoint"], "http://127.0.0.1:019000", "https://remote.example", "http://127.0.0.1:19001/?token=x"):
+            plan = dict(self.plan, admin_endpoint=origin)
+            with self.assertRaises(acceptance.AcceptanceError):
+                acceptance.validate_manifest(dict(self.manifest, plan=plan, plan_sha256=acceptance.digest(plan)))
+        old = dict(self.plan)
+        del old["admin_endpoint"]
+        acceptance.validate_manifest(dict(self.manifest, plan=old, plan_sha256=acceptance.digest(old)))
 
     def test_storage_inventory_uses_complete_live_server_configuration(self):
         api = acceptance.S3.__new__(acceptance.S3)
@@ -174,7 +206,7 @@ class AcceptanceTest(unittest.TestCase):
                 "backend": {"DrivesPerSet": [2], "TotalSets": [1]}}
         api.admin = Mock(return_value={"info": info})
         self.assertEqual(api.storage_paths(), ["/data/one", "/data/two"])
-        api.admin.assert_called_once_with("/rustfs/admin/v3/storageinfo")
+        api.admin.assert_called_once_with("/rustfs/admin/v5/storage?view=DETAIL")
         bad = []
         for field, value in (("observations", []), ("disks", info["disks"][:1]),
                              ("backend", {})):
@@ -454,11 +486,12 @@ sys.exit(1)
         api.session = SimpleNamespace(get_credentials=lambda: Credentials("test-access", "test-secret"))
         observed = []
         def open_request(request, **_):
+            self.assertEqual(request.full_url, self.plan["admin_endpoint"] + "/rustfs/admin/v5/scanner?view=DETAIL")
             observed.append({key.lower(): value for key, value in request.header_items()})
             return io.BytesIO(b"{}")
         opener = SimpleNamespace(open=open_request)
         with patch("urllib.request.build_opener", return_value=opener):
-            self.assertEqual(api.admin("/rustfs/admin/v3/scanner/status"), {})
+            self.assertEqual(api.admin("/rustfs/admin/v5/scanner?view=DETAIL"), {})
         self.assertEqual(observed[0]["x-amz-content-sha256"], acceptance.hashlib.sha256(b"").hexdigest())
         self.assertIn("x-amz-content-sha256", observed[0]["authorization"].lower())
 

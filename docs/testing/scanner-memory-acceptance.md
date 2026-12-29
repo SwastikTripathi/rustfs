@@ -9,7 +9,7 @@ This is an operator-run acceptance harness, not a CI gate or a throughput benchm
 
 Run wide and nested layouts as separate manifests. The defaults are 2,000,000 objects of 50 KiB, with 170,000 direct source prefixes for the wide layout. Nested keys put the same sources below `photos/xx/yy/`. Payloads are deterministic pseudorandom bytes, shared by all fixture objects; they are not a variable-size photo distribution. Each bucket also contains one small ownership marker. Exact listing and scanner usage checks include this marker separately, so expected scanner totals are **N + 1 objects**, with the marker's serialized bytes added to logical payload size.
 
-Every live observation verifies the running executable digest, process start identity, cgroup v2 memory limit and S3 endpoint binding. Docker mode additionally verifies the container's run label, bound data source and, for named volumes, the volume's run label. The source revision is declared build provenance; a digest match proves which binary is running, not that the declared source was independently rebuilt by this script. Keep the exact source archive and build receipt beside the evidence.
+Every live observation verifies the running executable digest, process start identity, cgroup v2 memory limit and both S3 and management endpoints binding. Docker mode additionally verifies the container's run label, bound data source and, for named volumes, the volume's run label. The source revision is declared build provenance; a digest match proves which binary is running, not that the declared source was independently rebuilt by this script. Keep the exact source archive and build receipt beside the evidence.
 
 Samples distinguish process RSS, anonymous RSS, `smaps_rollup` anonymous memory, cgroup current/peak usage, anonymous/file/slab/kernel accounting, swap and OOM events. A missing reading remains unknown. Optional Prometheus collection accepts live allocator requested bytes only when `rustfs_memory_allocator_malloc_requested_bytes_available` equals one. Reserved/committed bytes and allocation totals are not substitutes for active heap.
 
@@ -34,11 +34,14 @@ Use a new absolute output path. Values below are placeholders; source and binary
 ```sh
 python3 scripts/scanner_memory_acceptance.py prepare /tmp/scanner-memory-wide-pilot \
   --endpoint http://127.0.0.1:19000 \
+  --admin-endpoint http://127.0.0.1:19001 \
   --source-sha SOURCE_COMMIT_SHA \
   --binary-sha256 BINARY_SHA256 \
   --layout wide --objects 4096 --root-prefixes 256 --object-bytes 51200 \
   --data-volume scanner-memory-wide-pilot
 ```
+
+Publish the S3 and management listeners on the two loopback addresses in the plan. The same process or container must own both endpoints. Scanner, storage and usage observations use Admin V5 detail views. Keep earlier manifests for evidence and use a new run directory for live observations with separate listeners.
 
 Create that **new** named volume and the disposable service container with the printed `rustfs.scanner-memory.run-id=UUID` label. Start with `RUSTFS_SCANNER_ENABLED=false`, healing disabled, the chosen binary and the manifest's four-GiB limit. Publish the S3 port directly to the supplied loopback endpoint. Alternatively use `--data-root /absolute/owned/data` at preparation and bind that exact directory.
 

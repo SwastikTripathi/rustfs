@@ -19,7 +19,7 @@ METRICS_ENDPOINTS=""
 SAMPLES=30
 INTERVAL_SECS=60
 OUT_DIR=""
-MC_BIN="mc"
+RC_BIN="rc"
 AWSCURL_BIN="awscurl"
 JQ_BIN="jq"
 SKIP_HOST_TELEMETRY=false
@@ -38,8 +38,8 @@ Usage:
     --endpoint <url> [options]
 
 Required:
-  --alias                 Admin client alias used for config snapshots.
-  --endpoint              RustFS endpoint, for example http://127.0.0.1:9000.
+  --alias                 rc alias with a management endpoint for config snapshots.
+  --endpoint              Management origin, for example http://127.0.0.1:9001.
   RUSTFS_ACCESS_KEY       Admin access key for scanner status requests.
   RUSTFS_SECRET_KEY       Admin secret key for scanner status requests.
 
@@ -50,13 +50,13 @@ Optional:
   --region                SigV4 region (default: us-east-1).
   --deployment            single-disk | multi-disk | distributed (default: single-disk).
   --workload-label        Free-form workload label written to metadata.
-  --metrics-endpoints     Optional comma-separated RustFS endpoints for
+  --metrics-endpoints     Optional comma-separated management origins for
                           per-endpoint background-heal status and
                           /realtime?types=1&by-host=true&n=1 capture.
   --samples               Number of scanner status samples (default: 30).
   --interval-secs         Seconds between samples (default: 60).
   --out-dir               Output directory (default: target/bench/scanner-validation-<timestamp>).
-  --mc-bin                mc-compatible admin client (default: mc).
+  --rc-bin                V5 rc executable (default: rc). --mc-bin is an alias.
   --awscurl-bin           SigV4 HTTP client (default: awscurl).
   --jq-bin                jq-compatible JSON processor (default: jq).
   --rustfs-pid            RustFS process id for pidstat. If omitted, pidof rustfs is used.
@@ -112,7 +112,7 @@ parse_args() {
       --samples) SAMPLES="$(arg_value "$1" "${2:-}")"; shift 2 ;;
       --interval-secs) INTERVAL_SECS="$(arg_value "$1" "${2:-}")"; shift 2 ;;
       --out-dir) OUT_DIR="$(arg_value "$1" "${2:-}")"; shift 2 ;;
-      --mc-bin) MC_BIN="$(arg_value "$1" "${2:-}")"; shift 2 ;;
+      --rc-bin|--mc-bin) RC_BIN="$(arg_value "$1" "${2:-}")"; shift 2 ;;
       --awscurl-bin) AWSCURL_BIN="$(arg_value "$1" "${2:-}")"; shift 2 ;;
       --jq-bin) JQ_BIN="$(arg_value "$1" "${2:-}")"; shift 2 ;;
       --rustfs-pid) RUSTFS_PID="$(arg_value "$1" "${2:-}")"; shift 2 ;;
@@ -202,8 +202,8 @@ write_metadata() {
 }
 
 capture_config_snapshots() {
-  "$MC_BIN" admin config get "$ALIAS" scanner >"$OUT_DIR/scanner-config.before.txt"
-  "$MC_BIN" admin config get "$ALIAS" heal >"$OUT_DIR/heal-config.before.txt"
+  "$RC_BIN" admin config get --api-version v5 "$ALIAS" scanner >"$OUT_DIR/scanner-config.before.txt"
+  "$RC_BIN" admin config get --api-version v5 "$ALIAS" heal >"$OUT_DIR/heal-config.before.txt"
 }
 
 first_rustfs_pid() {
@@ -280,15 +280,15 @@ finalize_host_telemetry() {
 }
 
 scanner_status_url() {
-  printf '%s/rustfs/admin/v3/scanner/status\n' "${ENDPOINT%/}"
+  printf '%s/rustfs/admin/v5/scanner?view=DETAIL\n' "${ENDPOINT%/}"
 }
 
 background_heal_status_url() {
-  printf '%s/rustfs/admin/v3/background-heal/status\n' "${1%/}"
+  printf '%s/rustfs/admin/v5/healSummary?view=DETAIL\n' "${1%/}"
 }
 
 metrics_url() {
-  printf '%s/rustfs/admin/v3/realtime?types=1&by-host=true&n=1\n' "${1%/}"
+  printf '%s/rustfs/admin/media/v5/realtime?types=1&by-host=true&n=1\n' "${1%/}"
 }
 
 endpoint_label() {
@@ -352,7 +352,7 @@ started = time.monotonic_ns()
 started_unix = time.time_ns()
 try:
     with Path(output).open("wb") as stream:
-        process = OwnedCommand([binary, "--service", "s3", "--region", region, "--request", method, url], stream)
+        process = OwnedCommand([binary, "--fail-with-body", "--service", "s3", "--region", region, "--request", method, url], stream)
         status = process.wait(300)
 except subprocess.TimeoutExpired:
     status = 124
@@ -413,37 +413,13 @@ write_heal_status_summary() {
   local summary_file="$1"
   shift
 
-  "$JQ_BIN" -s '
-    {
-      healOperations: {
-        queueLength: (map(.healOperations.queueLength // .healQueueLength // 0) | add // 0),
-        activeTasks: (map(.healOperations.activeTasks // .healActiveTasks // 0) | add // 0),
-        queuedBySource: {
-          scanner: (map(.healOperations.queuedBySource.scanner // 0) | add // 0),
-          admin: (map(.healOperations.queuedBySource.admin // 0) | add // 0),
-          autoHeal: (map(.healOperations.queuedBySource.autoHeal // 0) | add // 0),
-          internal: (map(.healOperations.queuedBySource.internal // 0) | add // 0)
-        },
-        activeBySource: {
-          scanner: (map(.healOperations.activeBySource.scanner // 0) | add // 0),
-          admin: (map(.healOperations.activeBySource.admin // 0) | add // 0),
-          autoHeal: (map(.healOperations.activeBySource.autoHeal // 0) | add // 0),
-          internal: (map(.healOperations.activeBySource.internal // 0) | add // 0)
-        },
-        queuedByPriority: {
-          low: (map(.healOperations.queuedByPriority.low // 0) | add // 0),
-          normal: (map(.healOperations.queuedByPriority.normal // 0) | add // 0),
-          high: (map(.healOperations.queuedByPriority.high // 0) | add // 0),
-          urgent: (map(.healOperations.queuedByPriority.urgent // 0) | add // 0)
-        },
-        activeByPriority: {
-          low: (map(.healOperations.activeByPriority.low // 0) | add // 0),
-          normal: (map(.healOperations.activeByPriority.normal // 0) | add // 0),
-          high: (map(.healOperations.activeByPriority.high // 0) | add // 0),
-          urgent: (map(.healOperations.activeByPriority.urgent // 0) | add // 0)
-        }
-      }
-    }
+  # Each management endpoint returns a cluster snapshot. Keep all samples
+  # for comparison and take the first endpoint as the summary observer.
+  "$JQ_BIN" -e -s '
+    if length == 0 or any(.[]; .clusterStatusComplete != true or (.healOperations | type) != "object")
+    then error("missing or partial cluster heal snapshot")
+    else first | {healOperations}
+    end
   ' "$@" >"$summary_file"
 }
 
@@ -456,7 +432,7 @@ capture_background_heal_status_sample() {
   while IFS= read -r endpoint; do
     label="$(endpoint_label "$endpoint")"
     heal_status_file="$OUT_DIR/heal/background-heal-status.${label}.${index}.${ts}.json"
-    capture_http_request POST "$(background_heal_status_url "$endpoint")" "$heal_status_file" &
+    capture_http_request GET "$(background_heal_status_url "$endpoint")" "$heal_status_file" &
     CAPTURE_PIDS+=("$!")
     HEAL_STATUS_FILES+=("$heal_status_file")
   done < <(background_heal_status_endpoints)
@@ -498,8 +474,9 @@ capture_status_sample() {
   wait_capture_requests
   write_heal_status_summary "$heal_summary_file" "${HEAL_STATUS_FILES[@]}"
 
-  "$JQ_BIN" -r --arg ts "$ts" --slurpfile heal_status "$heal_summary_file" '
-    ($heal_status[0] // {}) as $heal |
+  "$JQ_BIN" -er --arg ts "$ts" --slurpfile heal_status "$heal_summary_file" '
+    if (.metrics | type) != "object" then error("missing scanner detail") else . end |
+    $heal_status[0] as $heal |
     [
       $ts,
       (.metrics.pacing_pressure.primary_pressure // ""),
@@ -591,7 +568,7 @@ EOF
 main() {
   parse_args "$@"
   validate_args
-  require_cmd "$MC_BIN"
+  require_cmd "$RC_BIN"
   require_cmd "$AWSCURL_BIN"
   require_cmd "$JQ_BIN"
   CAPTURE_CLOCK_ID=$("$SCRIPT_DIR/python_bin.sh" -c 'import uuid; print(uuid.uuid4())')
